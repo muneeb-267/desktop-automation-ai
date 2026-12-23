@@ -146,7 +146,7 @@ class DaiMicThread(QThread):
             rec_wake, rec_cmd = make_recs()
             self.status.emit("Opening microphone…")
             stream, cap_rate, channels = open_best_input_stream(sd)
-            self.status.emit("Offline mic on — say DAI wakeup")
+            self.status.emit("Offline mic on — say AI")
             last_partial = ""
             last_emitted = ""
             last_session = False

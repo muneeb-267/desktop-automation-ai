@@ -20,7 +20,7 @@ class DaiOverlay(QWidget):
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
         self.setObjectName("daiOverlay")
-        self.setWindowTitle("DAI")
+        self.setWindowTitle("AI")
         flags = Qt.Tool | Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint
         self.setWindowFlags(flags)
         self.setAttribute(Qt.WA_ShowWithoutActivating, True)
@@ -31,7 +31,8 @@ class DaiOverlay(QWidget):
         self._clarifying = False
         self._element_confirm = False
         self._chip_buttons: List[QPushButton] = []
-        self._agent_name = "DAI"
+        self._agent_name = "AI"
+        self.mic_label = "Google mic"
 
         root = QVBoxLayout(self)
         root.setContentsMargins(14, 12, 14, 12)
@@ -40,7 +41,7 @@ class DaiOverlay(QWidget):
         top = QHBoxLayout()
         self.dot = QLabel("✦")
         self.dot.setObjectName("daiDot")
-        self.title = QLabel("DAI")
+        self.title = QLabel("AI")
         self.title.setObjectName("daiTitle")
         hide = QPushButton("×")
         hide.setObjectName("daiHide")
@@ -59,7 +60,7 @@ class DaiOverlay(QWidget):
         top.addWidget(stop)
         top.addWidget(hide)
 
-        self.line = QLabel("Sleeping — say “DAI wakeup”")
+        self.line = QLabel("Sleeping — say “AI”")
         self.line.setObjectName("daiLine")
         self.line.setWordWrap(True)
 
@@ -106,7 +107,7 @@ class DaiOverlay(QWidget):
         self.set_mode("sleep")
 
     def set_brand(self, name: str) -> None:
-        self._agent_name = (name or "DAI").strip() or "DAI"
+        self._agent_name = (name or "AI").strip() or "AI"
         self.title.setText(self._agent_name)
         if self.line.text().startswith("Sleeping"):
             self.set_mode("sleep")
@@ -128,12 +129,12 @@ class DaiOverlay(QWidget):
             self.clear_clarify()
         if mode == "sleep":
             self.dot.setStyleSheet("color:#94a3b8;font-size:14px;")
-            self.line.setText(detail or f"Sleeping — say “{self._agent_name} wakeup”")
-            self.hint.setText("Google mic. Click the pill if wakeup is not heard.")
+            self.line.setText(detail or f"Sleeping — say “{self._agent_name}”")
+            self.hint.setText(f"{self.mic_label}. Click the pill if wake word is not heard.")
         elif mode == "active":
             self.dot.setStyleSheet("color:#16a34a;font-size:14px;")
             self.line.setText(detail or "Listening — what's next?")
-            self.hint.setText("Say done or DAI sleep to finish. STOP cancels.")
+            self.hint.setText(f"Say done or {self._agent_name} sleep to finish. STOP cancels.")
         elif mode == "analyze":
             self.dot.setStyleSheet("color:#818cf8;font-size:14px;")
             self.line.setText(detail or "Analyzing screen…")

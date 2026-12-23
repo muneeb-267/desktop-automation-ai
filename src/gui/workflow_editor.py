@@ -145,6 +145,9 @@ class WorkflowEditorDialog(QDialog):
             intent = row["intent"].currentText()
             target = row["target"].text().strip()
             value = row["value"].text().strip()
+            if intent in ("click_text", "click_button") and not target:
+                # The button name may be typed in either box
+                target, value = value, ""
             params: Dict[str, Any] = {}
             if intent == "wait":
                 try:

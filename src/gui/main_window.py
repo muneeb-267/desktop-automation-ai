@@ -70,6 +70,7 @@ from src.speech.wake import (
     set_agent_name,
     strip_wake,
     strip_wakeup,
+    verbatim_command,
 )
 
 
@@ -111,11 +112,19 @@ class MainWindow(QMainWindow):
         self._dai_active = False
         self._dai_primed = False
         self._dai_awaiting_confirm = False
+        self._dai_waiting_mic = False
         self._dai_queue: list = []
         self._live_desktop = False
         self._dai_last_cmd = ""
         self._dai_last_at = 0.0
         self._dai_engine = "google"
+        speech_cfg = self.config.get("speech", {})
+        self._wake_word_required = bool(speech_cfg.get("wake_word_required", True))
+        try:
+            timeout_s = float(speech_cfg.get("active_timeout_seconds", 6.0))
+        except (TypeError, ValueError):
+            timeout_s = 6.0
+        self._active_timeout_ms = max(2000, min(30000, int(timeout_s * 1000)))
         self.tasks = TaskManager()
         self.interpreter = CommandInterpreter()
         self._speech_finalizer = SpeechFinalizer()
@@ -202,10 +211,10 @@ class MainWindow(QMainWindow):
             sl.addWidget(btn)
 
         sl.addStretch()
-        ready = QLabel("● SYSTEM_READY")
-        ready.setObjectName("statusChip")
-        ready.setAlignment(Qt.AlignCenter)
-        sl.addWidget(ready)
+        self.ready_chip = QLabel("● Idle/Ready")
+        self.ready_chip.setObjectName("statusChip")
+        self.ready_chip.setAlignment(Qt.AlignCenter)
+        sl.addWidget(self.ready_chip)
         sl.addSpacing(8)
         signout = QPushButton("Sign Out")
         signout.setObjectName("btnSecondary")
@@ -345,7 +354,18 @@ class MainWindow(QMainWindow):
             gemini_key=str(conf.get("gemini_api_key") or speech_cfg.get("gemini_api_key") or "") if cloud_on else "",
         )
         self._apply_theme(str(conf.get("theme") or self.config.get("ui", {}).get("theme", "light")))
-        self._apply_agent_name(str(conf.get("agent_name") or self.config.get("speech", {}).get("wake_word") or "DAI"))
+        self._apply_agent_name(str(conf.get("agent_name") or self.config.get("speech", {}).get("wake_word") or "AI"))
+        self._apply_wake_policy(conf)
+
+    def _apply_wake_policy(self, conf: dict) -> None:
+        speech_cfg = self.config.get("speech", {})
+        raw_req = conf.get("wake_word_required", speech_cfg.get("wake_word_required", True))
+        self._wake_word_required = str(raw_req).lower() in ("1", "true", "yes")
+        try:
+            timeout_s = float(conf.get("active_timeout_seconds", speech_cfg.get("active_timeout_seconds", 6.0)))
+        except (TypeError, ValueError):
+            timeout_s = 6.0
+        self._active_timeout_ms = max(2000, min(30000, int(timeout_s * 1000)))
 
     def _apply_theme(self, theme: str) -> None:
         app = QApplication.instance()
@@ -374,7 +394,7 @@ class MainWindow(QMainWindow):
             self._dai_overlay.set_mode("sleep", f"Sleeping — say “{wake}”")
 
     def _wake_prompt(self) -> str:
-        return f"{agent_name()} wakeup"
+        return f"“{agent_name()}”"
 
     def _save_settings(self, values: dict) -> None:
         self.conf_repo.update_many(self.user["user_id"], values)
@@ -390,11 +410,12 @@ class MainWindow(QMainWindow):
         if values.get("theme"):
             self._apply_theme(str(values["theme"]))
         if values.get("agent_name") is not None:
-            self._apply_agent_name(str(values.get("agent_name") or "DAI"))
+            self._apply_agent_name(str(values.get("agent_name") or "AI"))
+        self._apply_wake_policy(values)
         QMessageBox.information(
             self,
             "Settings",
-            f"Settings applied.\nSay “{agent_name()} wakeup” to start listening.",
+            f"Settings applied.\nSay “{agent_name()}” or “{agent_name()}, open Chrome” to start listening.",
         )
         self.toast.show("Settings saved", "success")
         self._show_page("dashboard")
@@ -460,7 +481,8 @@ class MainWindow(QMainWindow):
             self.page_workflows.set_live_logs(live)
         elif page == "diagnostics":
             self._refresh_diagnostics()
-        QApplication.processEvents()
+        if self.isVisible():
+            QApplication.processEvents()
 
     def _search(self) -> None:
         q = self.search.text().strip()
@@ -493,7 +515,7 @@ class MainWindow(QMainWindow):
                 self._dai_overlay.set_mode("active", "Minimized — still listening")
             self.showMinimized()
             QApplication.processEvents()
-            self.page_voice.set_status_message("✓ Minimized (DAI still listening)")
+            self.page_voice.set_status_message(f"✓ Minimized ({agent_name()} still listening)")
             return
         if kind == "restore":
             self.showNormal()
@@ -520,6 +542,15 @@ class MainWindow(QMainWindow):
                 if self._dai_overlay:
                     self._dai_overlay.set_mode("busy", f"Queued: {text}")
             return
+        if not live_desktop:
+            # Spoken commands were already confirmed in _handle_dai_command
+            risky, prompt = must_confirm(text)
+            if risky and QMessageBox.question(
+                self, "Please confirm", prompt, QMessageBox.Yes | QMessageBox.No, QMessageBox.No
+            ) != QMessageBox.Yes:
+                self.page_voice.set_status_message("Cancelled — nothing was done.")
+                self.page_agent.set_status("Cancelled — nothing was done.")
+                return
         self._live_desktop = live_desktop
         self._dai_last_cmd = text
         if not live_desktop and self._current_page not in ("voice", "agent"):
@@ -532,6 +563,8 @@ class MainWindow(QMainWindow):
         except Exception:
             pass
         mode = "LIVE" if not self.pipeline.automation.dry_run else "dry-run"
+        self.page_dashboard.set_status("● Running…")
+        self.ready_chip.setText("● Running…")
         self.page_voice.set_busy(True)
         self.page_voice.set_status_message(f"STT: {text}  ·  Running ({mode})…")
         self.page_agent.set_status(f"STT: {text}  ·  Running ({mode})…")
@@ -559,6 +592,8 @@ class MainWindow(QMainWindow):
 
     def _on_command_done(self, result: dict) -> None:
         self.page_voice.set_busy(False)
+        self.page_dashboard.set_status("● Idle/Ready")
+        self.ready_chip.setText("● Idle/Ready")
         live = self._live_desktop
         self._live_desktop = False
         if self._dai_overlay:
@@ -607,6 +642,15 @@ class MainWindow(QMainWindow):
         if live and result.get("needs_confirm"):
             self._show_element_confirm(result)
             return
+        if live and result.get("needs_clarification") and result.get("suggestions"):
+            self._dai_awaiting_confirm = True
+            self._dai_sleep_timer.start(max(12000, self._active_timeout_ms))
+            if self._dai_overlay:
+                self._dai_overlay.show_clarify(self._dai_last_cmd, list(result["suggestions"]))
+            self.page_agent.show_clarify(self._dai_last_cmd, list(result["suggestions"]))
+            return
+        if not live and self._dai_active:
+            self._arm_dai_idle()
         if live:
             ok = bool(result.get("ok"))
             spoken = self._dai_last_cmd
@@ -682,6 +726,9 @@ class MainWindow(QMainWindow):
     def _on_workflow_fail(self, message: str) -> None:
         if self.isMinimized():
             self.showNormal()
+        self.page_dashboard.set_status("● Idle/Ready")
+        self.ready_chip.setText("● Idle/Ready")
+        self.page_voice.set_status_message(f"✗ {message}")
         QMessageBox.warning(self, "Workflow", message)
 
     def _on_workflow_done(self, _result: dict) -> None:
@@ -761,11 +808,11 @@ class MainWindow(QMainWindow):
     def _delete_workflow(self, workflow_id: int) -> None:
         if QMessageBox.question(self, "Delete", "Delete this workflow?") != QMessageBox.Yes:
             return
-        self.workflows.delete_workflow(workflow_id)
+        self.workflows.delete_workflow(workflow_id, user_id=self.user["user_id"])
         self.refresh_all()
 
     def _edit_workflow(self, workflow_id: int) -> None:
-        wf = self.workflows.get_workflow(workflow_id)
+        wf = self.workflows.get_workflow(workflow_id, user_id=self.user["user_id"])
         if not wf:
             QMessageBox.warning(self, "Edit", "Workflow not found.")
             return
@@ -774,9 +821,13 @@ class MainWindow(QMainWindow):
             return
         payload = dlg.result_payload()
         if payload.get("name"):
-            self.workflows.rename_workflow(workflow_id, payload["name"])
+            self.workflows.rename_workflow(
+                workflow_id, payload["name"], user_id=self.user["user_id"]
+            )
         if payload.get("tasks"):
-            self.workflows.save_tasks(workflow_id, payload["tasks"])
+            self.workflows.save_tasks(
+                workflow_id, payload["tasks"], user_id=self.user["user_id"]
+            )
         self.toast.show("Workflow updated", "success")
         self.refresh_all()
 
@@ -853,7 +904,15 @@ class MainWindow(QMainWindow):
         self.toast.show("Mic warm-up started", "info")
 
     def shutdown(self) -> None:
+        self._refresh_timer.stop()
+        if getattr(self, "toast", None) is not None and getattr(self.toast, "_timer", None) is not None:
+            self.toast._timer.stop()
         self._stop_dai_listener()
+        if getattr(self, "_highlight", None) is not None:
+            try:
+                self._highlight.close()
+            except Exception:
+                pass
         for worker in (self._command_worker, self._workflow_worker, self._speech_worker):
             if worker is not None and worker.isRunning():
                 if hasattr(worker, "stop"):
@@ -895,7 +954,14 @@ class MainWindow(QMainWindow):
 
     def _start_dai_chrome(self) -> None:
         self._dai_engine = "google"
-        thread = DaiChromeThread(parent=self)
+        if self._dai_overlay:
+            self._dai_overlay.mic_label = "Google mic"
+        thread = DaiChromeThread(
+            parent=self,
+            language=str((self.config.get("speech") or {}).get("language") or "en-IN"),
+        )
+        thread.mic_changed.connect(self._on_dai_mic_changed)
+        thread.speech_started.connect(self._on_dai_speech)
         thread.heard_final.connect(self._on_dai_final)
         thread.heard_partial.connect(self._on_dai_partial)
         thread.engine_ready.connect(self._on_dai_chrome_ready)
@@ -914,7 +980,12 @@ class MainWindow(QMainWindow):
 
     def _on_dai_chrome_ready(self) -> None:
         self._dai_engine = "google"
-        self._put_dai_to_sleep(f"Sleeping — say {self._wake_prompt()}")
+        if self._dai_active:
+            # Tapped while Chrome was still starting: stay awake
+            self._dai_waiting_mic = True
+            self._on_dai_mic_changed(True)
+        else:
+            self._put_dai_to_sleep(f"Sleeping — say {self._wake_prompt()}")
         self.page_voice.set_engine_label(
             f"Engine: {agent_name()} Google mic — say {self._wake_prompt()}, then keep speaking steps"
         )
@@ -936,6 +1007,7 @@ class MainWindow(QMainWindow):
     def _start_dai_vosk_fallback(self, reason: str = "") -> None:
         self._dai_engine = "offline"
         self._ensure_dai_overlay()
+        self._dai_overlay.mic_label = "Offline mic"
         detail = "Google mic failed — starting offline…"
         if reason:
             detail = reason[:90]
@@ -982,10 +1054,26 @@ class MainWindow(QMainWindow):
         if not self._dai_overlay or not text or self._dai_awaiting_confirm:
             return
         if self._dai_active:
+            self._arm_dai_idle()  # still speaking: do not fall asleep
             self._dai_overlay.set_mode("active", f"STT: {text}")
             return
         if looks_like_wakeup_progress(text):
             self._dai_overlay.set_mode("sleep", f"Hearing: {text}")
+
+    def _on_dai_speech(self) -> None:
+        if self._dai_active and not self._dai_awaiting_confirm:
+            self._arm_dai_idle()
+
+    def _on_dai_mic_changed(self, on: bool) -> None:
+        """Say 'listening' only when Chrome's microphone is really on."""
+        if not self._dai_active or self._dai_awaiting_confirm or self._busy():
+            return
+        if on and self._dai_waiting_mic:
+            self._dai_waiting_mic = False
+            self._dai_sleep_timer.start(max(12000, self._active_timeout_ms))
+            if self._dai_overlay:
+                self._dai_overlay.set_mode("active", "Listening — speak now")
+            self._listening_sound()
 
     def _on_dai_heard(self, text: str) -> None:
         self._on_dai_final(text, [])
@@ -993,6 +1081,23 @@ class MainWindow(QMainWindow):
     def _on_dai_final(self, text: str, alternatives: list | None = None) -> None:
         raw = " ".join((text or "").split())
         if not raw:
+            return
+        if not self._dai_active and len(raw.split()) <= 3 and not is_wake_phrase(raw):
+            # Google often lists the short wake word as its second guess
+            raw = next(
+                (a for a in alternatives or [] if is_wake_phrase(a) or is_wakeup_phrase(a)), raw
+            )
+        if (
+            not self._dai_active
+            and getattr(self, "_wake_word_required", True)
+            and not self._speech_finalizer.pending()
+            and not is_wake_phrase(raw)
+            and not is_wakeup_phrase(raw)
+            and not looks_like_wakeup_progress(raw)
+            and raw.lower() not in ("hey", "ok", "okay", "yo")
+        ):
+            # Ignore non-wake background speech immediately while idle so it
+            # cannot merge into a subsequent wake phrase.
             return
         released = self._speech_finalizer.feed_final(raw, list(alternatives or []))
         if released:
@@ -1024,8 +1129,10 @@ class MainWindow(QMainWindow):
         if self._dai_active and key in (
             "stop",
             "dai stop",
+            "ai stop",
             "stop now",
             "dai stop now",
+            "ai stop now",
             "cancel",
             "cancel task",
             "emergency stop",
@@ -1034,6 +1141,10 @@ class MainWindow(QMainWindow):
             return
 
         if not self._dai_active:
+            if not getattr(self, "_wake_word_required", True):
+                self._wake_dai()
+                self._handle_dai_command(raw, alts)
+                return
             if is_wakeup_phrase(raw) or (
                 self._dai_primed and is_wakeup_followup(raw)
             ):
@@ -1042,11 +1153,15 @@ class MainWindow(QMainWindow):
                 if leftover:
                     self._handle_dai_command(leftover, alts)
                 return
-            if is_wake_phrase(raw) and not strip_wake(raw):
-                self._dai_primed = True
-                self._dai_prime_timer.start(4000)
-                if self._dai_overlay:
-                    self._dai_overlay.set_mode("sleep", f"Heard {agent_name()} — now say wakeup")
+            if is_wake_phrase(raw):
+                leftover = strip_wake(raw)
+                self._wake_dai()
+                if leftover:
+                    self._handle_dai_command(leftover, alts)
+                else:
+                    self._listening_sound()
+                    if self._dai_overlay:
+                        self._dai_overlay.set_mode("active", "I'm listening… speak a command")
                 return
             return
 
@@ -1101,10 +1216,34 @@ class MainWindow(QMainWindow):
         if self._dai_overlay and self._dai_active and "Analyzing" in (message or ""):
             self._dai_overlay.set_mode("analyze", message[:80])
 
+    def _best_guess(self, spoken: str, alternatives: list) -> str:
+        """Google returns up to 5 guesses. Use the first one our command rules understand."""
+        if (self.tasks.session and self.tasks.session.pending) or (
+            self.pipeline.nlp.parse(spoken).intent != "unknown"
+        ):
+            return spoken
+        for guess in alternatives:
+            text = strip_wake(guess) if is_wake_phrase(guess) else guess
+            text = verbatim_command(text) or clean_spoken_command(normalize_command(text))
+            if text and self.pipeline.nlp.parse(text).intent != "unknown":
+                return text
+        return spoken
+
+    @staticmethod
+    def _listening_sound() -> None:
+        """Short sound, so the user knows when to speak."""
+        try:
+            import winsound
+
+            winsound.PlaySound("SystemAsterisk", winsound.SND_ALIAS | winsound.SND_ASYNC)
+        except Exception:
+            pass
+
     def _handle_dai_command(self, text: str, alternatives: list | None = None) -> None:
-        spoken = clean_spoken_command(normalize_command(text))
+        spoken = verbatim_command(text) or clean_spoken_command(normalize_command(text))
         if not spoken:
             return
+        spoken = self._best_guess(spoken, alternatives or [])
         agent_log(f'Voice: "{spoken}"')
         interp = self.interpreter.interpret(spoken, is_final=True, tasks=self.tasks)
         if interp.stop:
@@ -1301,13 +1440,14 @@ class MainWindow(QMainWindow):
     def _wake_dai(self) -> None:
         self._dai_active = True
         self._dai_primed = False
+        self._dai_waiting_mic = False
         self._dai_prime_timer.stop()
         self._dai_final_timer.stop()
         self._speech_finalizer.clear()
         self._dai_awaiting_confirm = False
         if self._dai_thread is not None and hasattr(self._dai_thread, "set_session_active"):
             self._dai_thread.set_session_active(True)
-        self._arm_dai_idle()
+        self._dai_sleep_timer.start(max(12000, self._active_timeout_ms))
         if self._dai_overlay:
             self._dai_overlay.clear_clarify()
             self._dai_overlay.show()
@@ -1336,11 +1476,17 @@ class MainWindow(QMainWindow):
         self.page_agent.clear_clarify()
 
     def _arm_dai_idle(self) -> None:
-        self._dai_sleep_timer.start(90000)
+        timeout_ms = getattr(self, "_active_timeout_ms", 6000)
+        self._dai_sleep_timer.start(max(2000, int(timeout_ms)))
 
     def _dai_idle_timeout(self) -> None:
         if self._busy():
             self._arm_dai_idle()
+            return
+        if not getattr(self._dai_thread, "mic_on", True):
+            self._put_dai_to_sleep()
+            if self._dai_overlay:
+                self._dai_overlay.set_mode("error", "The microphone is off. Click Retry mic.")
             return
         self._put_dai_to_sleep(f"Timed out. Sleeping — say {self._wake_prompt()}")
 
@@ -1350,9 +1496,22 @@ class MainWindow(QMainWindow):
             self._dai_overlay.set_mode("sleep", f"Sleeping — say {self._wake_prompt()}")
 
     def _dai_tap_wake(self) -> None:
-        """Click the DAI pill if “DAI wakeup” is not heard."""
+        """Click the AI pill if wake word is not heard."""
+        thread = self._dai_thread
+        if thread is None or not thread.isRunning():
+            if self._dai_setup is None or not self._dai_setup.isRunning():
+                self._restart_dai_listener()
+            return
         self._wake_dai()
-        self.page_voice.set_status_message("DAI listening (tapped)")
+        if hasattr(thread, "refresh_mic") and (
+            not thread.mic_on or time.monotonic() - thread.last_sound > 10
+        ):
+            # Nothing heard for a while: start a fresh session instead of trusting the old one
+            self._dai_waiting_mic = True
+            thread.refresh_mic()
+            if self._dai_overlay:
+                self._dai_overlay.set_mode("active", "Turning the microphone on…")
+        self.page_voice.set_status_message(f"{agent_name()} listening (tapped)")
 
     def _hide_dai_overlay(self) -> None:
         if self._dai_overlay:
