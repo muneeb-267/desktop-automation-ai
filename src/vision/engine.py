@@ -53,6 +53,7 @@ class VisionEngine:
         self.captures_dir.mkdir(parents=True, exist_ok=True)
         self.templates_dir.mkdir(parents=True, exist_ok=True)
         self._last_frame_rgb: Optional[np.ndarray] = None
+        self.store_captures = True  # Settings: store screenshots
         self.last_region = {"left": 0, "top": 0, "width": 0, "height": 0}
 
     def capture_screen(self) -> np.ndarray:
@@ -107,6 +108,8 @@ class VisionEngine:
     ) -> str:
         import cv2
 
+        if not self.store_captures:
+            return ""
         img = frame if frame is not None else self.capture_screen()
         bgr = cv2.cvtColor(img, cv2.COLOR_RGB2BGR)
         if boxes:
@@ -228,7 +231,94 @@ class VisionEngine:
         panels = self._ocr_bright_panels(img)
         if panels:
             words = merge_ocr_words([words, panels])
+        labels = self._ocr_button_labels(img, words)
+        if labels:
+            words = merge_ocr_words([words, labels])
         return words
+
+    @staticmethod
+    def _find_boxes(img, min_w: int, max_w: int, min_h: int, max_h: int) -> List[Tuple[int, int, int, int]]:
+        """Rectangles drawn on screen (buttons, input fields)."""
+        import cv2
+
+        gray = cv2.cvtColor(img, cv2.COLOR_RGB2GRAY)
+        edges = cv2.dilate(cv2.Canny(gray, 25, 80), np.ones((2, 2), np.uint8))
+        contours, _ = cv2.findContours(edges, cv2.RETR_LIST, cv2.CHAIN_APPROX_SIMPLE)
+        boxes: List[Tuple[int, int, int, int]] = []
+        for contour in contours:
+            x, y, w, h = cv2.boundingRect(contour)
+            if not (min_w <= w <= max_w and min_h <= h <= max_h) or w < h * 1.1:
+                continue
+            if cv2.contourArea(contour) < 0.75 * w * h:
+                continue
+            if any(abs(x - a) < 8 and abs(y - b) < 8 and abs(w - c) < 14 and abs(h - d) < 14
+                   for a, b, c, d in boxes):
+                continue
+            boxes.append((x, y, w, h))
+        return boxes
+
+    def _ocr_button_labels(self, img, words: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        """Read coloured buttons one by one; whole-screen OCR often skips them."""
+        import cv2
+
+        try:
+            boxes = self._find_boxes(img, 40, 420, 20, 80)
+        except Exception:
+            return []
+        gray = cv2.cvtColor(img, cv2.COLOR_RGB2GRAY)
+        found: List[Dict[str, Any]] = []
+        read = 0
+        for n, (x, y, w, h) in enumerate(sorted(boxes, key=lambda b: (b[1], b[0]))):
+            if any(
+                x <= i["x"] + i["w"] / 2 <= x + w and y <= i["y"] + i["h"] / 2 <= y + h
+                and float(i.get("conf") or 0) >= 60 and len(str(i.get("label") or "")) > 1
+                for i in words
+            ):
+                continue
+            crop = gray[y + 4:y + h - 4, x + 5:x + w - 5]
+            if crop.size == 0 or float(crop.std()) < 6:
+                continue
+            read += 1
+            if read > 40:
+                break
+            if float(np.median(crop)) < 128:
+                crop = cv2.bitwise_not(crop)
+            crop = cv2.normalize(crop, None, 0, 255, cv2.NORM_MINMAX)
+            crop = cv2.resize(crop, None, fx=3, fy=3, interpolation=cv2.INTER_CUBIC)
+            crop = cv2.copyMakeBorder(crop, 24, 24, 24, 24, cv2.BORDER_REPLICATE)
+            lines = 6 if h > 44 else 7  # tall buttons can hold two lines of text
+            for item in self._tesseract_pass(crop, lines, min_conf=45.0):
+                row = dict(item)
+                row["x"] = x + 5 + int((int(item["x"]) - 24) / 3)
+                row["y"] = y + 4 + int((int(item["y"]) - 24) / 3)
+                row["w"] = max(4, int(item["w"]) // 3)
+                row["h"] = max(4, int(item["h"]) // 3)
+                row["block"] = 9000 + n
+                found.append(row)
+        return found
+
+    def find_input_box(self, x: int, y: int, w: int, h: int, frame=None):
+        """The input field that belongs to a label: around it, below it, or to its right."""
+        img = frame if frame is not None else self._last_frame_rgb
+        if img is None:
+            return None
+        try:
+            boxes = self._find_boxes(img, 80, 1600, 20, 80)
+        except Exception:
+            return None
+        best = None
+        for bx, by, bw, bh in boxes:
+            if bx <= x and by <= y + h / 3 and bx + bw >= x + w and by + bh >= y + h * 2 / 3:
+                rank = 0
+            elif -4 <= by - (y + h) <= 60 and abs(bx - x) <= 60:
+                rank = 10 + by - (y + h)
+            elif -4 <= bx - (x + w) <= 300 and by <= y + h / 2 <= by + bh:
+                rank = 100 + bx - (x + w)
+            else:
+                continue
+            if best is None or rank < best[0]:
+                best = (rank, (bx, by, bw, bh))
+        return best[1] if best else None
 
     def _ocr_bright_panels(self, img) -> List[Dict[str, Any]]:
         """OCR white pill buttons (Horizon login) that get lost on a photo background."""
