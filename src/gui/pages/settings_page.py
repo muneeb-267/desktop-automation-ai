@@ -64,9 +64,9 @@ class SettingsPage(QWidget):
         name_lbl = QLabel("Call me")
         name_lbl.setMinimumWidth(140)
         self.agent_name = QLineEdit()
-        self.agent_name.setText("DAI")
+        self.agent_name.setText("AI")
         self.agent_name.setMaxLength(24)
-        self.agent_name.setPlaceholderText("DAI")
+        self.agent_name.setPlaceholderText("AI")
         self.agent_name.setMinimumHeight(34)
         self.agent_name.setMinimumWidth(180)
         name_row.addWidget(name_lbl)
@@ -74,7 +74,7 @@ class SettingsPage(QWidget):
         name_row.addStretch(1)
         cl.addLayout(name_row)
         name_tip = QLabel(
-            "Say this name plus “wakeup” to start listening, e.g. Alex wakeup. "
+            "Say this name to start listening, e.g. “AI” or “AI, open Chrome”. "
             "DAI still works as a backup."
         )
         name_tip.setObjectName("pageSubtitle")
@@ -199,6 +199,32 @@ class SettingsPage(QWidget):
         range_row.addWidget(hi)
         cl.addLayout(range_row)
 
+        voice_timing = QFormLayout()
+        self.wake_word_required = QCheckBox(
+            "Require wake word for hands-free listening (recommended)"
+        )
+        self.wake_word_required.setChecked(True)
+        self.active_timeout = QDoubleSpinBox()
+        self.active_timeout.setRange(2.0, 30.0)
+        self.active_timeout.setSingleStep(1.0)
+        self.active_timeout.setValue(6.0)
+        self.silence_sec = QDoubleSpinBox()
+        self.silence_sec.setRange(0.5, 5.0)
+        self.silence_sec.setSingleStep(0.1)
+        self.silence_sec.setValue(1.8)
+        self.max_phrase = QSpinBox()
+        self.max_phrase.setRange(5, 60)
+        self.max_phrase.setValue(30)
+        self.start_timeout = QSpinBox()
+        self.start_timeout.setRange(3, 30)
+        self.start_timeout.setValue(8)
+        cl.addWidget(self.wake_word_required)
+        voice_timing.addRow("Return to idle after (s)", self.active_timeout)
+        voice_timing.addRow("End utterance after silence (s)", self.silence_sec)
+        voice_timing.addRow("Max phrase length (s)", self.max_phrase)
+        voice_timing.addRow("Start timeout (s)", self.start_timeout)
+        cl.addLayout(voice_timing)
+
         # Cloud
         cl.addWidget(self._section("Cloud speech (optional)"))
         cloud_tip = QLabel(
@@ -283,7 +309,17 @@ class SettingsPage(QWidget):
         self.cloud_ai.setChecked(str(conf.get("cloud_ai", "0")) in ("1", "true", "True"))
         self.store_shots.setChecked(str(conf.get("store_screenshots", "1")) in ("1", "true", "True"))
         self.store_history.setChecked(str(conf.get("store_history", "1")) in ("1", "true", "True"))
-        self.agent_name.setText(str(conf.get("agent_name") or "DAI"))
+        self.agent_name.setText(str(conf.get("agent_name") or "AI"))
+        self.wake_word_required.setChecked(
+            str(conf.get("wake_word_required", "1")) in ("1", "true", "True")
+        )
+        try:
+            self.active_timeout.setValue(float(conf.get("active_timeout_seconds", 6.0)))
+            self.silence_sec.setValue(float(conf.get("silence_seconds", 1.8)))
+            self.max_phrase.setValue(int(float(conf.get("max_phrase_seconds", 30))))
+            self.start_timeout.setValue(int(float(conf.get("start_timeout_seconds", 8))))
+        except (TypeError, ValueError):
+            pass
 
     def _save(self) -> None:
         payload = {
@@ -293,6 +329,11 @@ class SettingsPage(QWidget):
             "pause_seconds": str(self.pause.value()),
             "voice_sensitivity": f"{self.voice.value() / 100:.2f}",
             "mic_sensitivity": f"{self.voice.value() / 100:.2f}",
+            "wake_word_required": "1" if self.wake_word_required.isChecked() else "0",
+            "active_timeout_seconds": str(self.active_timeout.value()),
+            "silence_seconds": str(self.silence_sec.value()),
+            "max_phrase_seconds": str(self.max_phrase.value()),
+            "start_timeout_seconds": str(self.start_timeout.value()),
             "ai_mode": self.ai_mode.currentText(),
             "confirm_plan": "1" if self.confirm_plan.isChecked() else "0",
             "min_confidence": str(self.min_conf.value()),
@@ -303,7 +344,7 @@ class SettingsPage(QWidget):
             "cloud_ai": "1" if self.cloud_ai.isChecked() else "0",
             "store_screenshots": "1" if self.store_shots.isChecked() else "0",
             "store_history": "1" if self.store_history.isChecked() else "0",
-            "agent_name": self.agent_name.text().strip() or "DAI",
+            "agent_name": self.agent_name.text().strip() or "AI",
         }
         if self.openai_key.text().strip():
             payload["openai_api_key"] = self.openai_key.text().strip()

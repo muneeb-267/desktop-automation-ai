@@ -45,13 +45,21 @@ class DashboardPage(QWidget):
         root.setContentsMargins(28, 22, 28, 20)
         root.setSpacing(16)
 
+        header_row = QHBoxLayout()
+        header_titles = QVBoxLayout()
         title = QLabel("System Dashboard")
         title.setObjectName("pageTitle")
         sub = QLabel("Monitor automations, success rate, and recent activity.")
         sub.setObjectName("pageSubtitle")
         sub.setWordWrap(True)
-        root.addWidget(title)
-        root.addWidget(sub)
+        header_titles.addWidget(title)
+        header_titles.addWidget(sub)
+        self.status_label = QLabel("● Idle/Ready")
+        self.status_label.setObjectName("statusChip")
+        self.status_label.setAlignment(Qt.AlignCenter)
+        header_row.addLayout(header_titles, 1)
+        header_row.addWidget(self.status_label, 0, Qt.AlignTop)
+        root.addLayout(header_row)
 
         metrics = QHBoxLayout()
         metrics.setSpacing(12)
@@ -196,6 +204,9 @@ class DashboardPage(QWidget):
 
         scroll.setWidget(host)
         outer.addWidget(scroll)
+
+    def set_status(self, status_text: str) -> None:
+        self.status_label.setText(status_text)
 
     def _section(self, text: str) -> QLabel:
         lab = QLabel(text)

@@ -56,9 +56,9 @@ class VoiceCommandPage(QWidget):
         t = QLabel("Voice Command")
         t.setObjectName("pageTitle")
         s = QLabel(
-            "DAI uses the Google/Chrome mic. Say “DAI wakeup”, then keep speaking "
-            "steps. DAI looks at the current screen, confirms only when unsure, "
-            "and waits for the next command. Say “done” or “DAI sleep” to finish. "
+            "AI uses the Google/Chrome mic. Say “AI”, then speak your "
+            "steps. AI looks at the current screen, confirms only when unsure, "
+            "and waits for the next command. Say “done” or “AI sleep” to finish. "
             "Hotkey: Ctrl+Space"
         )
         s.setObjectName("pageSubtitle")
@@ -85,7 +85,7 @@ class VoiceCommandPage(QWidget):
         self.status.setAlignment(Qt.AlignCenter)
 
         hint = QLabel(
-            "DAI wakeup · Open Chrome · Click Login · What’s next? · done"
+            "AI · Open Chrome · Click Login · What’s next? · done"
         )
         hint.setObjectName("pageSubtitle")
         hint.setAlignment(Qt.AlignCenter)
@@ -171,11 +171,11 @@ class VoiceCommandPage(QWidget):
             lambda v: self.sensitivity_changed.emit(v / 100.0)
         )
         rl.addWidget(self.sensitivity)
-        self.conf_lbl = QLabel("Engine: DAI Google mic — say DAI wakeup")
+        self.conf_lbl = QLabel("Engine: AI Google mic — say AI")
         self.conf_lbl.setObjectName("pageSubtitle")
         self.conf_lbl.setWordWrap(True)
         rl.addWidget(self.conf_lbl)
-        show_dai = QPushButton("Show DAI window")
+        show_dai = QPushButton("Show AI window")
         show_dai.setObjectName("btnSecondary")
         show_dai.clicked.connect(self.show_dai_requested.emit)
         rl.addWidget(show_dai)
