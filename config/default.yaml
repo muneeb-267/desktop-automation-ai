@@ -21,19 +21,37 @@ ui:
   min_height: 560
 
 speech:
-  # DAI overlay uses Chrome/Google Web Speech first; Vosk is fallback only
+  # AI overlay uses Chrome/Google Web Speech first; Vosk is fallback only
   engine: auto
-  wake_word: DAI
+  wake_word: "AI"
+  wake_word_required: true
+  active_timeout_seconds: 6.0
+  wake_aliases:
+    - "AI"
+    - "A I"
+    - "A.I."
+    - "a. i."
+    - "ai"
+    - "ay eye"
+    - "a eye"
+    - "hey AI"
+    - "hey A I"
+    - "okay AI"
+    - "ok AI"
+    - "DAI"
   overlay: true
   ambient_seconds: 0.08
-  phrase_time_limit: 3.5
-  listen_timeout: 3.5
+  silence_seconds: 1.8
+  max_phrase_seconds: 30.0
+  start_timeout_seconds: 8.0
+  phrase_time_limit: 30.0
+  listen_timeout: 8.0
   energy_threshold: 120
   mic_sensitivity: 0.9
-  pause_threshold: 0.35
-  non_speaking_duration: 0.2
-  language: "en-US"
-  browser_timeout: 22
+  pause_threshold: 1.8
+  non_speaking_duration: 1.5
+  language: "en-IN"  # South Asian English accent; use en-US for American
+  browser_timeout: 30
   bridge_host: "127.0.0.1"
   bridge_port: 8765
   # auto | openai | gemini — used when OPENAI_API_KEY / GEMINI_API_KEY are set
@@ -72,3 +90,52 @@ auth:
   default_password: ""
   default_email: ""
   default_display_name: ""
+
+# Known websites / web apps for "open <name>" (checked before local apps and files)
+websites:
+  ucp portal: "https://horizon.ucp.edu.pk"
+  student portal: "https://horizon.ucp.edu.pk"
+  horizon: "https://horizon.ucp.edu.pk"
+  chatgpt: "https://chatgpt.com"
+  chat gpt: "https://chatgpt.com"
+  openai: "https://chatgpt.com"
+  gmail: "https://mail.google.com"
+  youtube: "https://www.youtube.com"
+  youtube music: "https://music.youtube.com"
+  google: "https://www.google.com"
+  github: "https://github.com"
+  whatsapp: "https://web.whatsapp.com"
+  whatsapp web: "https://web.whatsapp.com"
+  linkedin: "https://www.linkedin.com"
+  facebook: "https://www.facebook.com"
+  instagram: "https://www.instagram.com"
+  twitter: "https://x.com"
+  x: "https://x.com"
+  reddit: "https://www.reddit.com"
+  stackoverflow: "https://stackoverflow.com"
+  stack overflow: "https://stackoverflow.com"
+  claude: "https://claude.ai"
+  gemini: "https://gemini.google.com"
+  netflix: "https://www.netflix.com"
+  amazon: "https://www.amazon.com"
+  wikipedia: "https://www.wikipedia.org"
+  drive: "https://drive.google.com"
+  google drive: "https://drive.google.com"
+  docs: "https://docs.google.com"
+  google docs: "https://docs.google.com"
+  maps: "https://maps.google.com"
+  google maps: "https://maps.google.com"
+  sheets: "https://docs.google.com/spreadsheets"
+  google sheets: "https://docs.google.com/spreadsheets"
+  slides: "https://docs.google.com/presentation"
+  google slides: "https://docs.google.com/presentation"
+  outlook: "https://outlook.live.com"
+  fiverr: "https://www.fiverr.com"
+  upwork: "https://www.upwork.com"
+  canva: "https://www.canva.com"
+  figma: "https://www.figma.com"
+  notion: "https://www.notion.so"
+  trello: "https://trello.com"
+  zoom: "https://zoom.us"
+  slack: "https://app.slack.com"
+  discord: "https://discord.com/app"
