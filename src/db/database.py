@@ -42,6 +42,17 @@ def verify_password(password: str, stored: str) -> bool:
     return stored == digest
 
 
+# UCP Horizon: open the site, choose Microsoft, then pick the UCP account.
+# "optional" steps are skipped when the student is already signed in.
+_PORTAL_NAME = "University Portal Login"
+_PORTAL_STEPS = [
+    (1, "open_url", "", "", "https://horizon.ucp.edu.pk", '{"url":"https://horizon.ucp.edu.pk"}'),
+    (2, "wait", "", "", "3", '{"seconds":3}'),
+    (3, "click_text", "", "Login with Microsoft", "", '{"optional":true,"wait_for":10,"must_if":"Enter Password","x":0,"y":0}'),  # x,y: take the top one if shown twice
+    (4, "click_text", "", "@ucp.edu.pk", "",
+     '{"optional":true,"wait_for":10,"needs_previous":true,"only_if":"Pick an account"}'),
+]
+
 _SAMPLE_WORKFLOWS = [
     (
         "Morning Study Setup",
@@ -64,13 +75,10 @@ _SAMPLE_WORKFLOWS = [
         ],
     ),
     (
-        "University Portal Login",
-        "Open browser for portal login assist",
+        _PORTAL_NAME,
+        "Open UCP Horizon and sign in with your Microsoft account",
         "manual",
-        [
-            (1, "open_app", "chrome", "", "", "{}"),
-            (2, "wait", "", "", "1", '{"seconds":1}'),
-        ],
+        _PORTAL_STEPS,
     ),
     (
         "Open Notepad Demo",
@@ -95,6 +103,56 @@ _SAMPLE_WORKFLOWS = [
         [
             (1, "open_app", "chrome", "", "", "{}"),
             (2, "search_web", "chrome", "", "latest research papers", "{}"),
+        ],
+    ),
+    (
+        "Open YouTube",
+        "Launch YouTube in browser",
+        "voice",
+        [
+            (1, "open_url", "", "", "https://www.youtube.com", '{"url":"https://www.youtube.com"}'),
+        ],
+    ),
+    (
+        "Open GitHub",
+        "Open GitHub repositories and code dashboard",
+        "voice",
+        [
+            (1, "open_url", "", "", "https://github.com", '{"url":"https://github.com"}'),
+        ],
+    ),
+    (
+        "Open Calculator",
+        "Launch Windows/desktop calculator",
+        "manual",
+        [
+            (1, "open_app", "calculator", "", "", "{}"),
+        ],
+    ),
+    (
+        "Open WhatsApp Web",
+        "Open WhatsApp Web in browser",
+        "voice",
+        [
+            (1, "open_url", "", "", "https://web.whatsapp.com", '{"url":"https://web.whatsapp.com"}'),
+        ],
+    ),
+    (
+        "Search Google & Open First Result",
+        "Search Google and click the top result",
+        "voice",
+        [
+            (1, "search_web", "chrome", "", "python documentation", '{"query":"python documentation"}'),
+            (2, "wait", "", "", "1.2", '{"seconds":1.2}'),
+            (3, "click_text", "", "__first_result__", "", '{"element":"__first_result__","first_result":true,"result_index":1}'),
+        ],
+    ),
+    (
+        "Open ChatGPT",
+        "Open ChatGPT web assistant in browser",
+        "voice",
+        [
+            (1, "open_url", "", "", "https://chatgpt.com", '{"url":"https://chatgpt.com"}'),
         ],
     ),
 ]
@@ -126,6 +184,40 @@ class Database:
         sql = _SCHEMA_PATH.read_text(encoding="utf-8")
         self._conn.executescript(sql)
         self._conn.commit()
+        self._upgrade_portal_workflow()
+
+    def _upgrade_portal_workflow(self) -> None:
+        """Give existing accounts the working portal steps; edited copies are left alone."""
+        for wf in self.fetchall("SELECT workflow_id FROM Workflow WHERE name = ?", (_PORTAL_NAME,)):
+            wid = int(wf["workflow_id"])
+            old = self.fetchall(
+                "SELECT * FROM Task WHERE workflow_id = ? ORDER BY step_order", (wid,)
+            )
+            untouched = [(t["intent"], t["target_app"]) for t in old] == [
+                ("open_app", "chrome"), ("wait", "")
+            ]
+            # Older versions lost the button names typed in the last box
+            broken = any(
+                t["intent"] in ("click_text", "click_button") and not t["target_element"] and t["input_value"]
+                for t in old
+            )
+            if not (untouched or broken):
+                continue
+            self.execute("DELETE FROM Task WHERE workflow_id = ?", (wid,))
+            for order, intent, app, element, value, params in _PORTAL_STEPS:
+                self.execute(
+                    """
+                    INSERT INTO Task (
+                        workflow_id, step_order, intent, target_app,
+                        target_element, input_value, params_json
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (wid, order, intent, app, element, value, params),
+                )
+            self.execute(
+                "UPDATE Workflow SET description = ? WHERE workflow_id = ?",
+                ("Open UCP Horizon and sign in with your Microsoft account", wid),
+            )
 
     def seed_user_workspace(self, user_id: int, config: Optional[Dict[str, Any]] = None) -> None:
         """Create default settings + starter workflows for a real user account."""
@@ -149,6 +241,12 @@ class Database:
             "store_screenshots": "1",
             "store_history": "1",
             "setup_complete": "0",
+            "agent_name": str(cfg.get("speech", {}).get("wake_word") or "AI"),
+            "wake_word_required": "1" if cfg.get("speech", {}).get("wake_word_required", True) else "0",
+            "active_timeout_seconds": str(cfg.get("speech", {}).get("active_timeout_seconds", 6.0)),
+            "silence_seconds": str(cfg.get("speech", {}).get("silence_seconds", 1.8)),
+            "max_phrase_seconds": str(cfg.get("speech", {}).get("max_phrase_seconds", 30.0)),
+            "start_timeout_seconds": str(cfg.get("speech", {}).get("start_timeout_seconds", 8.0)),
         }
         for key, value in defaults.items():
             self.execute(
