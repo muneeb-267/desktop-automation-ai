@@ -18,6 +18,20 @@ def load_config(path: Path | None = None) -> Dict[str, Any]:
     return data
 
 
+def load_websites_map(config: Dict[str, Any] | None = None) -> Dict[str, str]:
+    """Return lowercase name -> URL map from config/default.yaml."""
+    cfg = config if config is not None else load_config()
+    raw = cfg.get("websites") or {}
+    out: Dict[str, str] = {}
+    if isinstance(raw, dict):
+        for k, v in raw.items():
+            key = " ".join(str(k or "").strip().lower().split())
+            url = str(v or "").strip()
+            if key and url:
+                out[key] = url
+    return out
+
+
 def resolve_path(relative: str) -> Path:
     path = Path(relative)
     if path.is_absolute():

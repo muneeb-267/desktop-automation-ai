@@ -13,11 +13,12 @@ from src.db.repositories import NLPCommandRepository, UserConfRepository
 from src.logging_audit.service import AuditService
 from src.nlp.engine import NLPEngine, ParsedCommand
 from src.nlp.planner import ActionPlan, CommandPlanner, PlanStep
+from src.agent.analyzer import ScreenAnalyzer
 from src.agent.browser import apply_browser
 from src.agent.logs import agent_log
 from src.agent.resolver import resolve_click_target, visible_loginish
 from src.agent.semantic import expand_click_query
-from src.agent.sensitive import history_line_for_type, is_sensitive_request
+from src.agent.sensitive import HIDDEN, hide_values, history_line_for_type, is_sensitive_request
 from src.agent.verify import click_succeeded, page_snapshot
 from src.vision.engine import VisionEngine
 from src.vision.search_result import (
@@ -46,6 +47,7 @@ class AutomationPipeline:
         self.nlp = nlp or NLPEngine(
             nlp_cfg.get("spacy_model", "en_core_web_sm"),
             min_confidence=float(nlp_cfg.get("min_confidence", 0.45)),
+            websites=config.get("websites"),
         )
         self.vision = vision or VisionEngine(config)
         self.automation = automation or AutomationEngine(config)
@@ -64,6 +66,8 @@ class AutomationPipeline:
         self.last_boxes: List[Dict[str, Any]] = []
         self.last_plan: Optional[Dict[str, Any]] = None
         self.last_capture_path = ""
+        self.store_history = True
+        self.automation.should_stop = lambda: self._stop_requested
 
     def request_stop(self, reason: str = "User requested emergency stop.") -> None:
         self._stop_requested = True
@@ -85,21 +89,34 @@ class AutomationPipeline:
             conf.get("min_confidence", self.config.get("nlp", {}).get("min_confidence", 0.45))
         )
         self.safety = SafetyPolicy.from_config(self.config, conf)
+        self.store_history = str(conf.get("store_history", "1")) in ("1", "true", "True")
+        self.vision.store_captures = str(conf.get("store_screenshots", "1")) in ("1", "true", "True")
+
+    def _parse(self, text: str) -> ParsedCommand:
+        parsed = self.nlp.parse(text)
+        if parsed.intent == "unknown" and self.planner.mode == "enhanced":
+            corrected = self.nlp.correct_spelling(text)
+            if corrected:
+                retry = self.nlp.parse(corrected)
+                if retry.intent != "unknown":
+                    return retry
+        return parsed
+
+    @staticmethod
+    def _secrets(steps: List[Dict[str, Any]]) -> List[str]:
+        """Values typed into password-like fields; these must never reach the database."""
+        found = []
+        for step in steps or []:
+            ent = step.get("entities") or {}
+            value = str(ent.get("text") or "").strip()
+            if value and (
+                is_sensitive_request(str(ent.get("field") or "")) or is_sensitive_request(value)
+            ):
+                found.append(value)
+        return found
 
     def preview_plan(self, text: str, *, source: str = "text") -> ActionPlan:
-        parsed = self.nlp.parse(text)
-        if parsed.intent == "unknown" and source == "voice" and (parsed.raw_text or text).strip():
-            spoken = (parsed.raw_text or text).strip()
-            parsed.intent = "type_text"
-            parsed.entities = {**(parsed.entities or {}), "text": spoken}
-            parsed.confidence = max(parsed.confidence, 0.4)
-            parsed.steps = [
-                {
-                    "intent": "type_text",
-                    "entities": dict(parsed.entities),
-                    "confidence": parsed.confidence,
-                }
-            ]
+        parsed = self._parse(text)
         return self.planner.plan(parsed, parsed.raw_text or text)
 
     def _ensure_live_automation(self, intents: Optional[List[str]] = None) -> None:
@@ -141,21 +158,8 @@ class AutomationPipeline:
         emit = self._status_cb
 
         emit("AI planner: understanding your goal…")
-        parsed = self.nlp.parse(text)
-        # Voice: always turn STT into an action (type if we don't recognize a verb)
-        if parsed.intent == "unknown" and source == "voice" and (parsed.raw_text or text).strip():
-            spoken = (parsed.raw_text or text).strip()
-            parsed.intent = "type_text"
-            parsed.entities = {**(parsed.entities or {}), "text": spoken}
-            parsed.confidence = max(parsed.confidence, 0.4)
-            parsed.steps = [
-                {
-                    "intent": "type_text",
-                    "entities": dict(parsed.entities),
-                    "confidence": parsed.confidence,
-                }
-            ]
-
+        parsed = self._parse(text)
+        unresolved = str((parsed.entities or {}).get("unresolved_open") or "").strip()
         plan = self.planner.plan(parsed, parsed.raw_text or text)
         self.last_plan = plan.to_dict()
         emit(
@@ -163,34 +167,62 @@ class AutomationPipeline:
             f"~{plan.estimated_s:.0f}s"
         )
 
-        command_id = self.nlp_repo.create(
-            raw_text=text,
-            parsed_intent=parsed.intent,
-            entities={**(parsed.entities or {}), "plan": [s.title for s in plan.steps]},
-            confidence=parsed.confidence,
-            source=source,
-            user_id=user_id,
-        )
+        secrets = self._secrets(parsed.steps)
+        command_id = None
+        if self.store_history:
+            command_id = self.nlp_repo.create(
+                raw_text=hide_values(text, secrets),
+                parsed_intent=parsed.intent,
+                entities=hide_values(
+                    {**(parsed.entities or {}), "plan": [s.title for s in plan.steps]}, secrets
+                ),
+                confidence=parsed.confidence,
+                source=source,
+                user_id=user_id,
+            )
 
-        if plan.needs_clarification and parsed.intent == "unknown":
+        unclear = [
+            str((s.get("entities") or {}).get("unrecognized") or "")
+            for s in parsed.steps
+            if s.get("intent") == "unknown"
+        ]
+        if HIDDEN in text:
+            msg = "Passwords are not kept in the history. Please type the command again."
+            emit(msg)
+            return {"ok": False, "error": msg, "parsed": parsed.to_dict(), "plan": plan.to_dict(),
+                    "command_id": command_id}
+        if plan.needs_clarification and (parsed.intent == "unknown" or unclear):
             duration = int((time.perf_counter() - started) * 1000)
             hints = " · ".join(plan.suggestions[:4]) or "Open Chrome · Click Login"
-            msg = (
-                "I couldn't fully understand that.\n"
-                f"You said: “{text}”\n"
-                f"Maybe you meant: {hints}"
-            )
+            if unresolved:
+                msg = (
+                    f"Command not recognized. Please retry. "
+                    f"I wasn't sure whether “{unresolved}” is a website, app, or file.\n"
+                    f"Did you mean: {hints}"
+                )
+            elif parsed.intent != "unknown":
+                msg = (
+                    f"I did not understand “{', '.join(unclear)}”, so I did not start. "
+                    "Please rephrase that part."
+                )
+            else:
+                msg = (
+                    "Command not recognized. Please retry.\n"
+                    f"You said: “{text}”\n"
+                    f"Maybe you meant: {hints}"
+                )
             log_id = self.audit.log_execution(
                 status="Failed",
                 duration_ms=duration,
                 error_message=msg,
-                details={"parsed": parsed.to_dict(), "plan": plan.to_dict()},
+                details=self._log_details({"parsed": parsed.to_dict(), "plan": plan.to_dict()}, secrets),
                 user_id=user_id,
                 command_id=command_id,
             )
             emit(msg)
             return {
                 "ok": False,
+                "needs_clarification": True,
                 "parsed": parsed.to_dict(),
                 "plan": plan.to_dict(),
                 "suggestions": plan.suggestions,
@@ -278,8 +310,17 @@ class AutomationPipeline:
                     self.last_boxes = result.get("boxes") or []
                 if self.vision.last_frame is not None:
                     self.last_frame = self.vision.last_frame
+                failed = self._step_failure(result)
+                if failed:
+                    completed -= 1
+                    step.status = "failed"
+                    error = failed
+                    break
                 step.status = "done"
                 emit(f"✓ {step.title}")
+                if self._stop_requested:
+                    error = self._stop_reason or "Stopped by user"
+                    break
         except SafetyLimitError as exc:
             error = str(exc)
         except Exception as exc:
@@ -294,13 +335,16 @@ class AutomationPipeline:
             status=status,
             duration_ms=duration,
             error_message=error or "",
-            details={
-                "parsed": parsed.to_dict(),
-                "plan": plan.to_dict(),
-                "actions": actions_done,
-                "completed": completed,
-                "remaining": remaining,
-            },
+            details=self._log_details(
+                {
+                    "parsed": parsed.to_dict(),
+                    "plan": plan.to_dict(),
+                    "actions": actions_done,
+                    "completed": completed,
+                    "remaining": remaining,
+                },
+                secrets,
+            ),
             user_id=user_id,
             command_id=command_id,
             capture_paths=captures,
@@ -323,6 +367,11 @@ class AutomationPipeline:
             "remaining": remaining,
             "suggestions": plan.suggestions,
         }
+
+    def _log_details(self, details: Dict[str, Any], secrets: List[str]) -> Dict[str, Any]:
+        if not self.store_history:
+            return {k: v for k, v in details.items() if k in ("workflow_id", "completed", "remaining")}
+        return hide_values(details, secrets)
 
     def run_workflow(
         self,
@@ -352,21 +401,34 @@ class AutomationPipeline:
         actions_done: List[Dict[str, Any]] = []
         captures: List[str] = []
         error: Optional[str] = None
+        previous_done = True
         try:
             tasks = WorkflowService.fill_empty_clicks_after_search(list(wf.get("tasks") or []))
             self._ensure_live_automation(
                 [str((WorkflowService.task_to_step(t) or {}).get("intent") or "") for t in tasks]
             )
-            for task in tasks:
+            for count, task in enumerate(tasks, start=1):
                 if self._stop_requested:
                     error = "Stopped by user"
                     break
+                self.safety.check_time(time.perf_counter() - started)
+                self.safety.check_actions(count)
                 step = WorkflowService.task_to_step(task)
+                entities = step.get("entities") or {}
+                if entities.get("needs_previous") and not previous_done:
+                    continue
                 emit(f"Workflow step: {step['intent']}")
-                result = self._execute_step(step, user_id=user_id)
+                result = self._run_workflow_step(step, user_id, started, emit)
+                previous_done = not result.get("skipped")
                 actions_done.append(result)
                 if result.get("capture_path"):
                     captures.append(result["capture_path"])
+                error = self._step_failure(result)
+                if error:
+                    break
+                if self._stop_requested:
+                    error = "Stopped by user"
+                    break
         except Exception as exc:
             error = str(exc)
 
@@ -378,7 +440,9 @@ class AutomationPipeline:
             status=status,
             duration_ms=duration,
             error_message=error or "",
-            details={"workflow_id": workflow_id, "actions": actions_done},
+            details=self._log_details(
+                {"workflow_id": workflow_id, "actions": actions_done}, self._secrets(actions_done)
+            ),
             user_id=user_id,
             workflow_id=workflow_id,
             command_id=command_id,
@@ -392,6 +456,51 @@ class AutomationPipeline:
             "dry_run": self.automation.dry_run,
             "workflow": wf,
         }
+
+    def _run_workflow_step(self, step, user_id, started: float, emit) -> Dict[str, Any]:
+        """Run one step. "wait_for" lets a slow page load; "optional" skips a missing button."""
+        entities = step.get("entities") or {}
+        deadline = time.perf_counter() + float(entities.get("wait_for") or 0)
+        optional = bool(entities.get("optional")) and not self.automation.dry_run
+        while True:
+            result: Dict[str, Any] = {}
+            missing: Optional[Exception] = None
+            if entities.get("only_if") and not self.automation.dry_run:
+                if not self._screen_shows(str(entities["only_if"])):
+                    missing = RuntimeError(f"“{entities['only_if']}” is not on the screen.")
+            if missing is None:
+                try:
+                    result = self._execute_step(step, user_id=user_id)
+                except RuntimeError as exc:
+                    if not str(exc).startswith("Element not found"):
+                        raise
+                    missing = exc
+            if missing is None and not result.get("not_found"):
+                return result
+            if self._stop_requested:
+                return result or {"intent": step["intent"], "skipped": True}
+            if time.perf_counter() < deadline:
+                self.safety.check_time(time.perf_counter() - started)
+                emit(f"Waiting for “{entities.get('element') or entities.get('only_if')}”…")
+                time.sleep(0.5)
+                continue
+            if optional and not (
+                # Still on the login page: the button was missed, so do not report success
+                entities.get("must_if") and self._screen_shows(str(entities["must_if"]))
+            ):
+                emit(f"“{entities.get('element')}” is not on this page — step skipped.")
+                return {"intent": step["intent"], "skipped": True, "element": entities.get("element")}
+            if missing is not None:
+                raise missing
+            return result
+
+    def _screen_shows(self, text: str) -> bool:
+        wanted = " ".join(text.lower().split())
+        try:
+            state = ScreenAnalyzer(self.vision).analyze(self.vision.capture_screen())
+        except Exception:
+            return False
+        return any(wanted in " ".join((e.text or "").lower().split()) for e in state.elements)
 
     def run_workflow_by_name(
         self,
@@ -426,6 +535,15 @@ class AutomationPipeline:
             command_id=command_id,
             status_cb=status_cb,
         )
+
+    @staticmethod
+    def _step_failure(result: Dict[str, Any]) -> Optional[str]:
+        """A step that is unsure, or an app that stayed open, is not a success."""
+        if result.get("needs_confirm") or result.get("needs_secret"):
+            return str(result.get("confirm_prompt") or "I was not sure, so I stopped.")
+        if result.get("intent") == "close_app":
+            return str(result.get("error") or result.get("message") or "") or None
+        return None
 
     def _inspect_screen(self, element: str = "") -> Dict[str, Any]:
         emit = getattr(self, "_status_cb", None) or (lambda _m: None)
@@ -513,6 +631,13 @@ class AutomationPipeline:
         }
         result["boxes"] = boxes
         if not detection.found:
+            if self.automation.dry_run:
+                h, w = frame.shape[:2]
+                result["automation"] = self.automation.click(
+                    w // 2, h // 2, label=f"result {index}"
+                )
+                result["note"] = "Search result not visible; dry-run simulated click"
+                return result
             raise RuntimeError(
                 f"I cannot see result {index} on the current Chrome page. "
                 "Make sure Google results are visible, then say "
@@ -571,7 +696,13 @@ class AutomationPipeline:
                 raise RuntimeError(
                     "Click has no target. Say the button or link name, for example “click login”."
                 )
-        if entities.get("x") is not None and entities.get("y") is not None and not first and not result_index:
+        if (
+            entities.get("x") is not None
+            and entities.get("y") is not None
+            and not first
+            and not result_index
+            and (not element or self.automation.dry_run)
+        ):
             x, y = int(entities["x"]), int(entities["y"])
             result["automation"] = self.automation.click(
                 x, y, label=element or str(entities.get("label") or "")
@@ -589,18 +720,32 @@ class AutomationPipeline:
         time.sleep(0.55)
         frame = self.vision.capture_screen()
         self.automation.capture_region = dict(self.vision.last_region)
-        if not self.vision.last_capture_ok:
+        if not self.vision.last_capture_ok and not self.automation.dry_run:
             raise RuntimeError(
                 f"Screen capture failed: {self.vision.last_capture_error or 'unknown error'}"
             )
         if result_index:
             return self._click_ranked_result(result_index, frame, result)
+        near = None
+        if entities.get("x") is not None and entities.get("y") is not None:
+            near = (int(entities["x"]), int(entities["y"]))
         prefer = "template" if entities.get("prefer") == "template" else "ocr"
         if entities.get("skip_match"):
             return self._click_via_locate(element, prefer, frame, result, emit)
-        return self._click_via_resolver(element, frame, result, emit)
+        return self._click_via_resolver(
+            element, frame, result, emit, near=near, for_input=bool(entities.get("for_input"))
+        )
 
-    def _click_via_resolver(self, element: str, frame, result: Dict[str, Any], emit) -> Dict[str, Any]:
+    def _click_via_resolver(
+        self,
+        element: str,
+        frame,
+        result: Dict[str, Any],
+        emit,
+        *,
+        near: Optional[tuple] = None,
+        for_input: bool = False,
+    ) -> Dict[str, Any]:
         query = expand_click_query(element) or str(element or "")
         result["query"] = element
         result["expanded"] = query
@@ -608,6 +753,7 @@ class AutomationPipeline:
         agent_log("Hybrid resolver started")
         exclude: set = set()
         last_visible: List[Dict[str, Any]] = []
+        guesses: List[Dict[str, Any]] = []
         capture_path = ""
         for attempt in range(1, 4):
             if attempt > 1:
@@ -618,7 +764,15 @@ class AutomationPipeline:
                 self.automation.capture_region = dict(self.vision.last_region)
             before_sig = page_snapshot()
             result["page_before"] = before_sig
-            resolved = resolve_click_target(query, self.vision, frame, exclude_ids=exclude)
+            resolved = resolve_click_target(
+                query,
+                self.vision,
+                frame,
+                exclude_ids=exclude,
+                near=near,
+                region=self.vision.last_region,
+                for_input=for_input,
+            )
             result["strategies"] = list(resolved.strategies)
             result["matches"] = [
                 {
@@ -678,10 +832,20 @@ class AutomationPipeline:
                 candidates.append(el)
             if not candidates:
                 continue
-            if resolved.weak and attempt < 3:
+            if resolved.weak:
+                # Never click a guess: it can press the wrong button.
                 emit("Low-confidence match — checking other strategies first…")
+                guesses = [
+                    {"text": c.text, "score": 0.5, "x": c.x, "y": c.y,
+                     "width": c.width, "height": c.height}
+                    for c in candidates[:3]
+                ]
                 continue
             el = candidates[0]
+            if for_input and not (el.source == "ACCESSIBILITY" and el.type == "input"):
+                box = self.vision.find_input_box(el.x, el.y, el.width, el.height, frame)
+                if box:
+                    el.x, el.y, el.width, el.height = box
             clicked, check, after_sig, ok = self._click_resolved(
                 el, frame, before_sig, emit
             )
@@ -700,26 +864,32 @@ class AutomationPipeline:
             result["page_after"] = after_sig
             result["boxes"] = [el.to_dict()]
             result["capture_path"] = capture_path
-            if self.automation.dry_run or ok:
-                return result
-            emit(f"“{el.text}” didn't change the page — recovering…")
-            agent_log(f"No PAGE_CHANGED after {resolved.method} click")
-            exclude.add(el.id)
+            if not (self.automation.dry_run or ok):
+                # Many buttons change little on screen. Clicking again would press twice.
+                emit(f"Clicked “{el.text}” once — no large change seen on screen.")
+                agent_log(f"No PAGE_CHANGED after {resolved.method} click")
+            return result
         result["capture_path"] = capture_path
-        if last_visible:
+        if (last_visible or guesses) and not self.automation.dry_run:
             result["needs_confirm"] = True
             result["confirm_prompt"] = (
                 f"I couldn't lock onto “{element}” after accessibility, OCR, and vision. "
                 "Do you mean one of these?"
             )
-            result["candidates"] = last_visible
+            result["candidates"] = guesses or last_visible
+            result["not_found"] = True
             return result
         if not (element or "").strip():
             raise RuntimeError(
                 "Click has no target. Say the button or link name, for example “click login”."
             )
+        if self.automation.dry_run:
+            h, w = frame.shape[:2]
+            result["automation"] = self.automation.click(w // 2, h // 2, label=element)
+            result["note"] = "Element not on screen; dry-run simulated click"
+            return result
         raise RuntimeError(
-            f"Could not find on-screen element: {element}. "
+            f"Element not found: {element}. "
             "I tried accessibility, semantic text, OCR, and vision. "
             "If the button is visible, install Tesseract OCR and pywinauto, then try again."
         )
@@ -781,7 +951,7 @@ class AutomationPipeline:
                     result["note"] = "Element not found; dry-run used screen center"
                     return result
                 raise RuntimeError(
-                    f"Could not find on-screen element: {element}. "
+                    f"Element not found: {element}. "
                     "If the button is visible, install Tesseract OCR and try again."
                 )
         result["capture_path"] = self.vision.save_capture(
@@ -811,16 +981,18 @@ class AutomationPipeline:
             result["verification"] = check
             result["page_after"] = after_sig
             if not click_succeeded(before_sig, after_sig, bool(check.get("changed"))):
-                emit("Click missed — retrying a bit lower")
-                result["automation"] = self.automation.click(
-                    detection.x, detection.y + 14, label=detection.label or element
-                )
-                time.sleep(0.45)
-                after2 = self.vision.capture_screen()
-                check2 = self.vision.frame_changed(frame, after2, threshold=0.012)
-                result["verification_retry"] = check2
-                result["page_after"] = page_snapshot()
+                emit("Clicked once — no large change seen on screen.")
         return result
+
+    @staticmethod
+    def _field_unclear(click_res: Dict[str, Any], field: str, result: Dict[str, Any]) -> bool:
+        """Do not type when the right box was not selected."""
+        if not click_res.get("needs_confirm"):
+            return False
+        result["needs_confirm"] = True
+        result["confirm_prompt"] = f"I could not tell which box is “{field}”, so I typed nothing."
+        result["candidates"] = click_res.get("candidates") or []
+        return True
 
     def _execute_step(
         self, step: Dict[str, Any], *, user_id: Optional[int] = None
@@ -831,13 +1003,7 @@ class AutomationPipeline:
 
         if intent == "open_app":
             app = entities.get("app", "") or entities.get("query", "")
-            try:
-                result["automation"] = self.automation.open_app(app)
-            except Exception:
-                # Free-form: open whatever matches on disk
-                result["automation"] = self.automation.find_and_open(
-                    str(entities.get("query") or app)
-                )
+            result["automation"] = self.automation.open_app(app)
             follow = entities.get("follow_up")
             if follow:
                 follow_parsed = self.nlp.parse(follow)
@@ -873,8 +1039,10 @@ class AutomationPipeline:
             field = entities.get("field")
             if field:
                 # Focus named field first (form-friendly)
-                click_res = self._click_element(str(field), {"element": field})
+                click_res = self._click_element(str(field), {"element": field, "for_input": True})
                 result["focus"] = click_res
+                if self._field_unclear(click_res, str(field), result):
+                    return result
                 if click_res.get("capture_path"):
                     result["capture_path"] = click_res["capture_path"]
             result["automation"] = self.automation.type_text(entities.get("text", ""))
@@ -886,8 +1054,10 @@ class AutomationPipeline:
             emit = getattr(self, "_status_cb", None) or (lambda _m: None)
             if field:
                 emit(f"Filling form field “{field}”…")
-                click_res = self._click_element(field, {"element": field})
+                click_res = self._click_element(field, {"element": field, "for_input": True})
                 result["focus"] = click_res
+                if self._field_unclear(click_res, field, result):
+                    return result
                 if click_res.get("capture_path"):
                     result["capture_path"] = click_res["capture_path"]
                 result["boxes"] = click_res.get("boxes")
@@ -911,8 +1081,40 @@ class AutomationPipeline:
             result["automation"] = self.automation.wait(float(entities.get("seconds", 1)))
             return result
 
-        if intent in ("minimize_window", "restore_window"):
-            result["note"] = "handled by the DAI window"
+        if intent == "close_app":
+            app = str(entities.get("app") or "").strip()
+            if not app or app in ("__focused__", "the window", "this window", "current window", "window"):
+                res = self.automation.close_focused_window()
+                if res.get("blocked") and res.get("needs_confirm"):
+                    result["needs_confirm"] = True
+                    result["confirm_prompt"] = res["confirm_prompt"]
+                result["automation"] = res
+            else:
+                res = self.automation.close_app(app)
+                result["automation"] = res
+                if res.get("status") == "waiting_for_user":
+                    result["waiting_for_user"] = True
+                    result["message"] = res.get("message", "")
+                elif not res.get("success", False) and not self.automation.dry_run:
+                    result["error"] = res.get("error") or res.get("message")
+            return result
+
+        if intent == "close_tab":
+            result["automation"] = self.automation.press("ctrl+w")
+            return result
+
+        if intent == "minimize_window":
+            app = str(entities.get("app") or "").strip()
+            result["automation"] = self.automation.minimize_window(
+                app if app not in ("__focused__", "the window", "this window", "window") else None
+            )
+            return result
+
+        if intent == "restore_window":
+            app = str(entities.get("app") or "").strip()
+            result["automation"] = self.automation.restore_window(
+                app if app not in ("__focused__", "the window", "this window", "window") else None
+            )
             return result
 
         if intent in ("inspect_screen", "verify_screen"):
@@ -934,9 +1136,7 @@ class AutomationPipeline:
             "browser_forward",
             "browser_refresh",
             "new_tab",
-            "close_tab",
             "switch_tab",
-            "close_app",
         ):
             kind = {
                 "open_url": "OPEN_URL",
@@ -944,9 +1144,7 @@ class AutomationPipeline:
                 "browser_forward": "FORWARD",
                 "browser_refresh": "REFRESH",
                 "new_tab": "NEW_TAB",
-                "close_tab": "CLOSE_TAB",
                 "switch_tab": "SWITCH_TAB",
-                "close_app": "CLOSE_APP",
             }[intent]
             result["automation"] = apply_browser(self.automation, kind, entities)
             return result

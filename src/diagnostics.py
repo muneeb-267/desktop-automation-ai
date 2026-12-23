@@ -72,8 +72,10 @@ def _probe_capture(config: Dict[str, Any]) -> str:
 def _probe_mic() -> str:
     import sounddevice as sd
 
-    n = len(sd.query_devices())
-    return f"{n} PortAudio device(s)"
+    n = sum(1 for d in sd.query_devices() if int(d.get("max_input_channels") or 0) > 0)
+    if not n:
+        raise RuntimeError("No microphone found. Connect one, then Re-scan.")
+    return f"{n} microphone input(s)"
 
 
 def _probe_vosk() -> str:
