@@ -11,10 +11,123 @@ import webbrowser
 from typing import Any, Dict, List, Optional
 from urllib.parse import quote_plus
 
+from src.config import load_websites_map
+
 _CHROME_A11Y_FLAGS = (
     "--force-renderer-accessibility",
     "--remote-debugging-port=9222",
 )
+
+
+def _windows_start_menu_match(app_lower: str) -> Optional[str]:
+    """Find a Start Menu .lnk/.exe matching app_lower on Windows (no fuzzy file search)."""
+    from pathlib import Path
+
+    if not app_lower:
+        return None
+    roots = [
+        Path(os.environ.get("PROGRAMDATA", r"C:\ProgramData"))
+        / "Microsoft"
+        / "Windows"
+        / "Start Menu"
+        / "Programs",
+        Path(os.environ.get("APPDATA", ""))
+        / "Microsoft"
+        / "Windows"
+        / "Start Menu"
+        / "Programs",
+    ]
+    tokens = [t for t in app_lower.split() if t]
+    best_exact: Optional[str] = None
+    best_prefix: Optional[str] = None
+    for root in roots:
+        if not str(root) or not root.exists():
+            continue
+        try:
+            for item in root.rglob("*"):
+                if item.suffix.lower() not in (".lnk", ".exe"):
+                    continue
+                stem = item.stem.lower()
+                if stem == app_lower:
+                    best_exact = str(item)
+                    break
+                if stem.startswith(app_lower) or (
+                    len(tokens) > 1 and all(tok in stem for tok in tokens)
+                ):
+                    best_prefix = best_prefix or str(item)
+            if best_exact:
+                break
+        except Exception:
+            continue
+    return best_exact or best_prefix
+
+
+def _windows_registry_app_path(app_lower: str) -> Optional[str]:
+    """Look up <app>.exe in Windows App Paths registry."""
+    try:
+        import winreg  # type: ignore
+    except Exception:
+        return None
+    exe = app_lower if app_lower.endswith(".exe") else f"{app_lower}.exe"
+    for hive in (winreg.HKEY_CURRENT_USER, winreg.HKEY_LOCAL_MACHINE):
+        try:
+            key_path = rf"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\{exe}"
+            with winreg.OpenKey(hive, key_path) as key:
+                val, _ = winreg.QueryValueEx(key, None)
+                if val and os.path.exists(str(val).strip('"')):
+                    return str(val).strip('"')
+        except OSError:
+            continue
+    return None
+
+
+def find_installed_app(app: str, system: Optional[str] = None) -> Optional[str]:
+    """Return executable/shortcut path if app is an installed desktop app, else None."""
+    app_l = " ".join((app or "").strip().lower().split())
+    if not app_l:
+        return None
+    sys_name = (system or platform.system()).lower()
+    known_builtins = {
+        "chrome",
+        "google chrome",
+        "msedge",
+        "edge",
+        "microsoft edge",
+        "firefox",
+        "notepad",
+        "calculator",
+        "calc",
+        "explorer",
+        "file explorer",
+        "cmd",
+        "code",
+        "vscode",
+        "vs code",
+        "terminal",
+        "powershell",
+        "paint",
+        "mspaint",
+        "word",
+        "winword",
+        "excel",
+        "powerpoint",
+        "outlook",
+        "task manager",
+    }
+    if app_l in known_builtins:
+        return app_l
+    if " " not in app_l:
+        hit = shutil.which(app_l) or (shutil.which(f"{app_l}.exe") if sys_name == "windows" else None)
+        if hit:
+            return hit
+    if sys_name == "windows":
+        reg_hit = _windows_registry_app_path(app_l)
+        if reg_hit:
+            return reg_hit
+        menu_hit = _windows_start_menu_match(app_l)
+        if menu_hit:
+            return menu_hit
+    return None
 
 
 class AutomationEngine:
@@ -27,6 +140,7 @@ class AutomationEngine:
         self.post_action_delay = float(auto.get("post_action_delay", 0.06))
         self.app_launch_wait = float(auto.get("app_launch_wait", 0.45))
         self.failsafe = bool(auto.get("failsafe", True))
+        self.websites = load_websites_map(config)
         self._history: List[Dict[str, Any]] = []
         self._session: List[Dict[str, Any]] = []
         self._session_active = False
@@ -34,6 +148,8 @@ class AutomationEngine:
         self._pyautogui_error = ""
         self._pyautogui = self._load_pyautogui()
         self.capture_region: Dict[str, Any] = {}
+        # Set by the pipeline so STOP can interrupt a wait
+        self.should_stop = lambda: False
 
     def _load_pyautogui(self):
         """Import PyAutoGUI; tolerate missing tkinter/MouseInfo on some Linux setups."""
@@ -212,9 +328,9 @@ class AutomationEngine:
         return entry
 
     def scroll(self, direction: str = "down", amount: int = 3) -> Dict[str, Any]:
-        clicks = amount * 120 if direction in ("up", "left") else -amount * 120
-        # pyautogui.scroll uses "clicks" units; keep moderate values
-        units = amount * 3 if direction in ("up", "left") else -amount * 3
+        # Windows counts 120 units per wheel notch; Linux and macOS count notches
+        step = 120 if platform.system().lower() == "windows" else 3
+        units = amount * step if direction in ("up", "left") else -amount * step
         if direction in ("left", "right"):
             entry = self._record("hscroll", direction=direction, amount=amount)
             if not self.dry_run and self._pyautogui:
@@ -236,7 +352,12 @@ class AutomationEngine:
         delay = float(seconds)
         if self.dry_run:
             delay = min(delay, 0.15)
-        time.sleep(max(0.0, delay))
+        end = time.monotonic() + max(0.0, delay)
+        while not self.should_stop():
+            left = end - time.monotonic()
+            if left <= 0:
+                break
+            time.sleep(min(0.1, left))
         return entry
 
     def open_url(self, url: str) -> Dict[str, Any]:
@@ -280,13 +401,15 @@ class AutomationEngine:
         return entry
 
     def open_app(self, app: str) -> Dict[str, Any]:
-        """Launch a common desktop application by friendly name."""
-        app_l = (app or "").strip().lower()
-        # Treat google as browser+google.com
-        if app_l in ("google", "google.com"):
-            return self.open_url("https://www.google.com")
+        """Launch an installed desktop application (never falls back to fuzzy file search)."""
+        app_l = " ".join((app or "").strip().lower().split())
+        # Priority 1: Known website map
+        if app_l in self.websites:
+            return self.open_url(self.websites[app_l])
         system = platform.system().lower()
         commands = self._resolve_launch_command(app_l, system)
+        if not commands:
+            raise RuntimeError(f"Could not find installed application '{app}'.")
         entry = self._record("open_app", app=app_l, commands=commands, system=system)
         if self.dry_run:
             return entry
@@ -299,6 +422,8 @@ class AutomationEngine:
                         stdout=subprocess.DEVNULL,
                         stderr=subprocess.DEVNULL,
                     )
+                elif system == "windows" and str(cmd).lower().endswith(".lnk"):
+                    os.startfile(str(cmd))  # type: ignore[attr-defined]
                 elif system == "windows":
                     subprocess.Popen(cmd, shell=True)
                 else:
@@ -308,11 +433,6 @@ class AutomationEngine:
                 return entry
             except Exception as exc:
                 last_error = exc
-        # Fallback: treat as a file/folder name on the user's machine
-        try:
-            return self.find_and_open(app)
-        except Exception:
-            pass
         if last_error:
             entry["error"] = str(last_error)
             raise RuntimeError(f"Could not open app '{app}': {last_error}") from last_error
@@ -384,6 +504,8 @@ class AutomationEngine:
         search_roots = [
             home / "Desktop",
             home / "OneDrive" / "Desktop",
+            home / "Pictures",
+            home / "OneDrive" / "Pictures",
             home / "Documents",
             home / "Downloads",
             home / "OneDrive" / "Documents",
@@ -465,9 +587,8 @@ class AutomationEngine:
         else:
             target = dest / src.name
 
+        target = self._free_name(target)
         if src.is_dir():
-            if target.exists():
-                shutil.rmtree(target)
             shutil.copytree(src, target)
         else:
             target.parent.mkdir(parents=True, exist_ok=True)
@@ -476,6 +597,17 @@ class AutomationEngine:
         entry["dest_resolved"] = str(target)
         self._sleep(0.05)
         return entry
+
+    @staticmethod
+    def _free_name(target):
+        """Never overwrite: 'report.txt' becomes 'report (2).txt' when the name is taken."""
+        if not target.exists():
+            return target
+        stem, suffix = (target.name, "") if target.is_dir() else (target.stem, target.suffix)
+        n = 2
+        while (target.parent / f"{stem} ({n}){suffix}").exists():
+            n += 1
+        return target.parent / f"{stem} ({n}){suffix}"
 
     def move_file(self, source: str, destination: str) -> Dict[str, Any]:
         """Move a file/folder to a destination folder or path."""
@@ -506,7 +638,9 @@ class AutomationEngine:
             dest.parent.mkdir(parents=True, exist_ok=True)
             target = dest
 
-        shutil.move(str(src), str(target))
+        if target.resolve() != src.resolve():
+            target = self._free_name(target)
+            shutil.move(str(src), str(target))
         entry["moved_to"] = str(target)
         entry["dest_resolved"] = str(target)
         self._sleep(0.05)
@@ -555,15 +689,26 @@ class AutomationEngine:
         mapping_win: Dict[str, List[Any]] = {
             "chrome": [chrome_cmd, "start chrome", "start msedge"] if chrome_cmd else ["start chrome", "start msedge"],
             "msedge": ["start msedge"],
+            "edge": ["start msedge"],
             "firefox": ["start firefox"],
             "notepad": ["notepad"],
             "calculator": ["calc"],
+            "calc": ["calc"],
             "explorer": ["explorer"],
+            "file explorer": ["explorer"],
             "cmd": ["start cmd"],
             "code": ["code"],
+            "vscode": ["code"],
+            "vs code": ["code"],
             "terminal": ["start wt", "start cmd"],
-            "gmail": ["start https://mail.google.com"],
-            "youtube": ["start https://www.youtube.com"],
+            "powershell": ["start powershell"],
+            "paint": ["mspaint"],
+            "mspaint": ["mspaint"],
+            "word": ["start winword"],
+            "winword": ["start winword"],
+            "excel": ["start excel"],
+            "powerpoint": ["start powerpnt"],
+            "task manager": ["taskmgr"],
         }
         chrome_bin = _chrome_executable()
         mapping_linux = {
@@ -578,10 +723,9 @@ class AutomationEngine:
             "explorer": [["thunar"], ["nautilus"], ["xdg-open", os_path_home()]],
             "terminal": [["x-terminal-emulator"], ["gnome-terminal"], ["xterm"]],
             "code": [["code"]],
+            "vscode": [["code"]],
             "cmd": [["x-terminal-emulator"]],
             "msedge": [["microsoft-edge"], ["microsoft-edge-stable"]],
-            "gmail": [[chrome_bin, "https://mail.google.com"] if chrome_bin else ["xdg-open", "https://mail.google.com"]],
-            "youtube": [[chrome_bin, "https://www.youtube.com"] if chrome_bin else ["xdg-open", "https://www.youtube.com"]],
         }
         mapping_mac = {
             "chrome": [["open", "-a", "Google Chrome"]],
@@ -591,23 +735,322 @@ class AutomationEngine:
             "explorer": [["open", "."]],
             "terminal": [["open", "-a", "Terminal"]],
             "code": [["open", "-a", "Visual Studio Code"], ["code"]],
-            "gmail": [["open", "https://mail.google.com"]],
-            "youtube": [["open", "https://www.youtube.com"]],
         }
         if system == "windows":
-            cmds = mapping_win.get(app, [f"start {app}"])
-            return [c for c in cmds if c]
+            cmds = mapping_win.get(app)
+            if cmds:
+                return [c for c in cmds if c]
+            installed = find_installed_app(app, system)
+            if installed:
+                if installed.lower().endswith(".lnk"):
+                    return [installed]
+                return [[installed]]
+            return []
         if system == "darwin":
-            return mapping_mac.get(app, [["open", "-a", app]])
+            cmds = mapping_mac.get(app)
+            if cmds:
+                return cmds
+            installed = find_installed_app(app, system)
+            return [["open", "-a", installed]] if installed else []
         cmds = mapping_linux.get(app)
         if not cmds:
-            return [[app]]
+            installed = find_installed_app(app, system)
+            return [[installed]] if installed else []
         # Filter out None chrome paths
         cleaned = []
         for c in cmds:
             if c and c[0]:
                 cleaned.append(c)
-        return cleaned or [[app]]
+        return cleaned
+
+    def get_active_window_title(self) -> str:
+        """Get the title of the currently focused/active window."""
+        sys_name = platform.system().lower()
+        if sys_name == "windows":
+            try:
+                import ctypes
+                user32 = ctypes.windll.user32
+                hwnd = user32.GetForegroundWindow()
+                if hwnd:
+                    length = user32.GetWindowTextLengthW(hwnd)
+                    if length > 0:
+                        buf = ctypes.create_unicode_buffer(length + 1)
+                        user32.GetWindowTextW(hwnd, buf, length + 1)
+                        return buf.value
+            except Exception:
+                pass
+        elif sys_name == "darwin":
+            try:
+                script = 'tell application "System Events" to get name of first process whose frontmost is true'
+                res = subprocess.run(["osascript", "-e", script], capture_output=True, text=True, timeout=2.0)
+                return res.stdout.strip()
+            except Exception:
+                pass
+        elif sys_name == "linux":
+            try:
+                res = subprocess.run(["xdotool", "getactivewindow", "getwindowname"], capture_output=True, text=True, timeout=2.0)
+                return res.stdout.strip()
+            except Exception:
+                pass
+        return ""
+
+    def is_process_running(self, proc_name: str) -> bool:
+        """Check whether a process is currently running."""
+        sys_name = platform.system().lower()
+        target = proc_name.lower().strip()
+        if sys_name == "windows":
+            try:
+                res = subprocess.run(
+                    ["tasklist", "/FI", f"IMAGENAME eq {proc_name}"],
+                    capture_output=True,
+                    text=True,
+                    timeout=3.0,
+                )
+                return target in res.stdout.lower()
+            except Exception:
+                return False
+        else:
+            try:
+                base = target.replace(".exe", "")
+                res = subprocess.run(["pgrep", "-f", base], capture_output=True, timeout=3.0)
+                return res.returncode == 0
+            except Exception:
+                return False
+
+    def _resolve_process_names(self, app: str) -> List[str]:
+        app_lower = app.lower().strip()
+        if app_lower.endswith(".exe"):
+            return [app_lower]
+        mapping: Dict[str, List[str]] = {
+            "chrome": ["chrome.exe"],
+            "google chrome": ["chrome.exe"],
+            "notepad": ["notepad.exe"],
+            "edge": ["msedge.exe"],
+            "msedge": ["msedge.exe"],
+            "microsoft edge": ["msedge.exe"],
+            "firefox": ["firefox.exe"],
+            "calculator": ["CalculatorApp.exe", "calc.exe"],
+            "calc": ["calc.exe", "CalculatorApp.exe"],
+            "code": ["Code.exe"],
+            "vscode": ["Code.exe"],
+            "visual studio code": ["Code.exe"],
+            "explorer": ["explorer.exe"],
+            "word": ["WINWORD.EXE"],
+            "winword": ["WINWORD.EXE"],
+            "powerpoint": ["POWERPNT.EXE"],
+            "task manager": ["Taskmgr.exe"],
+            "cmd": ["cmd.exe"],
+            "terminal": ["WindowsTerminal.exe", "cmd.exe"],
+        }
+        return mapping.get(app_lower, [f"{app_lower}.exe"])
+
+    def close_focused_window(self) -> Dict[str, Any]:
+        """Close the active window gracefully with a guard preventing Automate AI self-close."""
+        active_title = self.get_active_window_title()
+        title_l = (active_title or "").lower()
+        # Self-close guard: prevent closing Automate AI window without confirmation
+        is_self = any(k in title_l for k in ("automate ai", "automate-ai", "desktop-automation", "desktop automation"))
+        if is_self:
+            return {
+                "action": "close_focused_window",
+                "blocked": True,
+                "needs_confirm": True,
+                "confirm_prompt": "You are about to close the Automate AI window. Please confirm if you want to exit Automate AI.",
+                "active_title": active_title,
+                "success": False,
+            }
+
+        entry = self._record("close_focused_window", active_title=active_title)
+        if self.dry_run:
+            entry["dry_run"] = True
+            entry["success"] = True
+            return entry
+
+        # Live graceful close via Alt+F4
+        self.press("alt+f4")
+        self.wait(0.5)
+        new_title = self.get_active_window_title()
+        entry["previous_title"] = active_title
+        entry["current_title"] = new_title
+        entry["success"] = (new_title != active_title) or (not active_title)
+        return entry
+
+    def close_app(self, app_name: str) -> Dict[str, Any]:
+        """Close an application gracefully (pywinauto / WM_CLOSE / taskkill without /F)."""
+        app_clean = (app_name or "").strip()
+        entry = self._record("close_app", app=app_clean)
+        if not app_clean:
+            entry["success"] = False
+            entry["error"] = "No application specified to close."
+            return entry
+
+        if self.dry_run:
+            entry["dry_run"] = True
+            entry["success"] = True
+            entry["status"] = "dry_run"
+            return entry
+
+        sys_name = platform.system().lower()
+        if sys_name == "windows":
+            procs = self._resolve_process_names(app_clean)
+            running_proc = None
+            for p in procs:
+                if self.is_process_running(p):
+                    running_proc = p
+                    break
+
+            if not running_proc:
+                entry["success"] = True
+                entry["status"] = "not_running"
+                entry["message"] = f"{app_clean} is not running."
+                return entry
+
+            # 1. Attempt pywinauto graceful close if available
+            closed_via_pywinauto = False
+            try:
+                import pywinauto
+
+                app_ctrl = pywinauto.Application().connect(path=running_proc, timeout=2.0)
+                app_ctrl.top_window().close()
+                closed_via_pywinauto = True
+            except Exception:
+                pass
+
+            # 2. Send WM_CLOSE to matching windows
+            try:
+                import ctypes
+                from ctypes import wintypes
+
+                user32 = ctypes.windll.user32
+                WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+                matched_hwnds = []
+
+                def enum_proc(hwnd, lparam):
+                    if user32.IsWindowVisible(hwnd):
+                        length = user32.GetWindowTextLengthW(hwnd)
+                        if length > 0:
+                            buf = ctypes.create_unicode_buffer(length + 1)
+                            user32.GetWindowTextW(hwnd, buf, length + 1)
+                            if app_clean.lower() in buf.value.lower():
+                                matched_hwnds.append(hwnd)
+                    return True
+
+                user32.EnumWindows(WNDENUMPROC(enum_proc), 0)
+                for h in matched_hwnds:
+                    user32.PostMessageW(h, 0x0010, 0, 0)  # WM_CLOSE = 0x0010
+            except Exception:
+                pass
+
+            # 3. Graceful taskkill (NO /F flag = graceful WM_CLOSE)
+            try:
+                subprocess.run(
+                    ["taskkill", "/IM", running_proc],
+                    capture_output=True,
+                    text=True,
+                    timeout=5.0,
+                )
+            except Exception as exc:
+                entry["taskkill_error"] = str(exc)
+
+            # 4. Verification: wait up to 3.5s for process to exit
+            time.sleep(0.4)
+            for _ in range(11):
+                if not self.is_process_running(running_proc):
+                    entry["success"] = True
+                    entry["status"] = "closed"
+                    entry["proc"] = running_proc
+                    return entry
+                time.sleep(0.3)
+
+            # If still running, the app likely has unsaved work prompting the user
+            entry["success"] = False
+            entry["status"] = "waiting_for_user"
+            entry["proc"] = running_proc
+            entry["message"] = f"{app_clean} did not exit — it may have unsaved changes or is waiting for user confirmation."
+            return entry
+        elif sys_name == "darwin":
+            try:
+                subprocess.run(["osascript", "-e", f'quit app "{app_clean}"'], capture_output=True, timeout=5.0)
+                entry["success"] = True
+                entry["status"] = "closed"
+                return entry
+            except Exception as exc:
+                entry["success"] = False
+                entry["error"] = str(exc)
+                return entry
+        else:
+            try:
+                subprocess.run(["pkill", "-15", "-f", app_clean], capture_output=True, timeout=5.0)
+                entry["success"] = True
+                entry["status"] = "closed"
+                return entry
+            except Exception as exc:
+                entry["success"] = False
+                entry["error"] = str(exc)
+                return entry
+
+    def minimize_window(self, app_name: Optional[str] = None) -> Dict[str, Any]:
+        """Minimize the active window or target app."""
+        entry = self._record("minimize_window", app=app_name or "")
+        if self.dry_run:
+            entry["success"] = True
+            entry["dry_run"] = True
+            return entry
+        sys_name = platform.system().lower()
+        if sys_name == "windows":
+            try:
+                import ctypes
+                user32 = ctypes.windll.user32
+                hwnd = user32.GetForegroundWindow()
+                if hwnd:
+                    user32.ShowWindow(hwnd, 6)  # SW_MINIMIZE = 6
+                    entry["success"] = True
+                    return entry
+            except Exception:
+                pass
+            self.press("win+down")
+            entry["success"] = True
+            return entry
+        elif sys_name == "darwin":
+            self.press("cmd+m")
+            entry["success"] = True
+            return entry
+        else:
+            self.press("alt+f9")
+            entry["success"] = True
+            return entry
+
+    def restore_window(self, app_name: Optional[str] = None) -> Dict[str, Any]:
+        """Restore or maximize the active window or target app."""
+        entry = self._record("restore_window", app=app_name or "")
+        if self.dry_run:
+            entry["success"] = True
+            entry["dry_run"] = True
+            return entry
+        sys_name = platform.system().lower()
+        if sys_name == "windows":
+            try:
+                import ctypes
+                user32 = ctypes.windll.user32
+                hwnd = user32.GetForegroundWindow()
+                if hwnd:
+                    user32.ShowWindow(hwnd, 9)  # SW_RESTORE = 9
+                    entry["success"] = True
+                    return entry
+            except Exception:
+                pass
+            self.press("win+up")
+            entry["success"] = True
+            return entry
+        elif sys_name == "darwin":
+            self.press("cmd+ctrl+f")
+            entry["success"] = True
+            return entry
+        else:
+            self.press("alt+f10")
+            entry["success"] = True
+            return entry
+
 
 
 def os_path_home() -> str:
