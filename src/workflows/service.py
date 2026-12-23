@@ -29,13 +29,24 @@ class WorkflowService:
             item["rules"] = self.rules.list_for_workflow(item["workflow_id"])
         return items
 
-    def get_workflow(self, workflow_id: int) -> Optional[Dict[str, Any]]:
+    def get_workflow(
+        self, workflow_id: int, *, user_id: Optional[int] = None
+    ) -> Optional[Dict[str, Any]]:
         wf = self.workflows.get(workflow_id)
-        if not wf:
+        if not wf or int(wf.get("is_active", 1)) == 0:
+            return None
+        if user_id is not None and int(wf.get("user_id") or 0) != int(user_id):
             return None
         wf["tasks"] = self.tasks.list_for_workflow(workflow_id)
         wf["rules"] = self.rules.list_for_workflow(workflow_id)
         return wf
+
+    def _assert_owner(self, workflow_id: int, user_id: Optional[int]) -> None:
+        if user_id is None:
+            return
+        wf = self.workflows.get(workflow_id)
+        if not wf or int(wf.get("user_id") or 0) != int(user_id):
+            raise PermissionError("Unauthorized workflow modification")
 
     def create_workflow(
         self,
@@ -51,13 +62,22 @@ class WorkflowService:
             self.tasks.replace_tasks(wid, tasks)
         return wid
 
-    def rename_workflow(self, workflow_id: int, name: str) -> None:
+    def rename_workflow(
+        self, workflow_id: int, name: str, *, user_id: Optional[int] = None
+    ) -> None:
+        self._assert_owner(workflow_id, user_id)
         self.workflows.rename(workflow_id, name)
 
-    def delete_workflow(self, workflow_id: int) -> None:
+    def delete_workflow(
+        self, workflow_id: int, *, user_id: Optional[int] = None
+    ) -> None:
+        self._assert_owner(workflow_id, user_id)
         self.workflows.delete(workflow_id)
 
-    def save_tasks(self, workflow_id: int, tasks: List[Dict[str, Any]]) -> None:
+    def save_tasks(
+        self, workflow_id: int, tasks: List[Dict[str, Any]], *, user_id: Optional[int] = None
+    ) -> None:
+        self._assert_owner(workflow_id, user_id)
         self.tasks.replace_tasks(workflow_id, tasks)
 
     def find_by_name(self, user_id: int, name: str) -> Optional[Dict[str, Any]]:
@@ -193,8 +213,8 @@ class WorkflowService:
             elif action == "open_url":
                 mapped.append(
                     {
-                        "intent": "open_app",
-                        "target_app": "chrome",
+                        "intent": "open_url",
+                        "target_app": "",
                         "target_element": "",
                         "input_value": item.get("url", ""),
                         "params": {"url": item.get("url", "")},
@@ -276,7 +296,9 @@ class WorkflowService:
                 params = WorkflowService._task_params(item)
                 target = str(item.get("target_element") or "").strip()
                 if not target:
-                    target = str(params.get("label") or params.get("element") or "").strip()
+                    target = str(
+                        params.get("label") or params.get("element") or item.get("input_value") or ""
+                    ).strip()
                 if not target:
                     if after_search:
                         item["target_element"] = FIRST_RESULT_ELEMENT
@@ -307,6 +329,13 @@ class WorkflowService:
             entities["app"] = task.get("target_app", "") or entities.get("app", "")
             if entities.get("url") and not entities.get("app"):
                 entities["app"] = "chrome"
+        elif intent == "open_url":
+            entities["url"] = (
+                entities.get("url")
+                or task.get("input_value")
+                or task.get("target_element")
+                or ""
+            )
         elif intent == "open_file":
             entities.setdefault("query", task.get("input_value") or "")
             if task.get("input_value") and not entities.get("path"):
@@ -316,6 +345,7 @@ class WorkflowService:
                 task.get("target_element", "")
                 or entities.get("element", "")
                 or entities.get("label", "")
+                or task.get("input_value", "")
             )
             if not str(entities.get("element") or "").strip() and (
                 entities.get("first_result") or entities.get("result_index")
