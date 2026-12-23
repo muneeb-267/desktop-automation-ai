@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import re
-from typing import Tuple
+from typing import Any, List, Tuple
 
 _SENSITIVE_HINT = re.compile(
     r"\b(password|passcode|pin|otp|one[\s-]?time|security code|cvv|"
@@ -41,3 +41,25 @@ def history_line_for_type(*, sensitive: bool, field: str = "") -> str:
     if field:
         return f"Typed into {field}."
     return "Typed text."
+
+
+HIDDEN = "[hidden]"
+
+
+def hide_values(data: Any, secrets: List[str]) -> Any:
+    """Copy data for the log with every secret value replaced."""
+    if not secrets:
+        return data
+    if isinstance(data, dict):
+        # tokens/lemmas would leak the secret in pieces
+        return {
+            k: ([] if k in ("tokens", "lemmas", "pos_tags") else hide_values(v, secrets))
+            for k, v in data.items()
+        }
+    if isinstance(data, (list, tuple)):
+        return [hide_values(v, secrets) for v in data]
+    if isinstance(data, str):
+        for secret in secrets:
+            data = re.sub(re.escape(secret), HIDDEN, data, flags=re.I)
+        return data
+    return data

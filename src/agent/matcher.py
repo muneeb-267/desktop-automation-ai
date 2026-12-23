@@ -107,6 +107,14 @@ def score_element(query: str, element: ScreenElement) -> float:
     return round(float(score), 3)
 
 
+def _same_spot(a: ScreenElement, b: ScreenElement) -> bool:
+    w = min(a.x + a.width, b.x + b.width) - max(a.x, b.x)
+    h = min(a.y + a.height, b.y + b.height) - max(a.y, b.y)
+    if w <= 0 or h <= 0:
+        return False
+    return w * h >= 0.6 * max(1, min(a.width * a.height, b.width * b.height))
+
+
 def match_elements(query: str, elements: Sequence[ScreenElement]) -> MatchResult:
     q = " ".join((query or "").split())
     ranked = []
@@ -115,6 +123,12 @@ def match_elements(query: str, elements: Sequence[ScreenElement]) -> MatchResult
         if s >= 0.35:
             ranked.append(RankedMatch(element=el, score=s, reason=el.text))
     ranked.sort(key=lambda m: (m.score, len(m.element.text or "")), reverse=True)
+    # The same spot can be read twice (link + label, or a longer phrase around it)
+    unique: List[RankedMatch] = []
+    for m in ranked:
+        if not any(_same_spot(m.element, u.element) for u in unique):
+            unique.append(m)
+    ranked = unique
     result = MatchResult(query=q, matches=ranked[:6])
     branded = unique_brand_element(q, elements)
     if branded is not None:
@@ -126,6 +140,10 @@ def match_elements(query: str, elements: Sequence[ScreenElement]) -> MatchResult
         return result
     if len(ranked) >= 2 and ranked[0].score >= MEDIUM:
         a, b = ranked[0], ranked[1]
+        wanted = expand_click_query(q) or normalize_ocr_query(q)
+        exact = [normalize_ocr_query(m.element.text or "") == wanted for m in (a, b)]
+        if exact == [True, False]:
+            return result
         same_family = SequenceMatcher(None, a.element.text.lower(), b.element.text.lower()).ratio() > 0.45
         loginish = "login" in q.lower() or "sign" in q.lower()
         if loginish and same_family and (a.score - b.score) < 0.12 and b.score >= 0.55:

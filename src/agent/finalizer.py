@@ -14,7 +14,7 @@ _NAKED = re.compile(
     re.I,
 )
 _IMMEDIATE = re.compile(
-    r"^(dai\s+)?(stop|cancel|emergency stop|done|finish|sleep|wakeup|wake up)(\s+now)?$"
+    r"^((dai|ai)\s+)?(stop|cancel|emergency stop|done|finish|sleep|wakeup|wake up)(\s+now)?$"
     r"|^cancel task$",
     re.I,
 )

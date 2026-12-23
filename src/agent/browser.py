@@ -5,6 +5,8 @@ from __future__ import annotations
 from typing import Any, Dict
 from urllib.parse import quote_plus
 
+from src.config import load_websites_map
+
 
 def ensure_url(raw: str) -> str:
     t = (raw or "").strip()
@@ -12,6 +14,10 @@ def ensure_url(raw: str) -> str:
         return ""
     if t.startswith(("http://", "https://")):
         return t
+    sites = load_websites_map()
+    low = " ".join(t.lower().split())
+    if low in sites:
+        return sites[low]
     if " " not in t and "." in t:
         return "https://" + t.lstrip("/")
     return f"https://www.google.com/search?q={quote_plus(t)}"

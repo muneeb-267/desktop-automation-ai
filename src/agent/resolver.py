@@ -11,6 +11,7 @@ from src.agent.analyzer import ScreenAnalyzer
 from src.agent.elements import ScreenElement, ScreenState
 from src.agent.matcher import is_auto_click, match_elements, unique_brand_element
 from src.agent.semantic import expand_click_query
+from src.vision.ocr_text import brand_tokens, normalize_ocr_query
 
 
 @dataclass
@@ -29,6 +30,20 @@ class ResolveResult:
     weak: bool = False
 
 
+_FILLER_WORDS = {"the", "a", "an", "on", "in", "with", "to", "my", "button", "link", "tab",
+                 "field", "box", "icon", "option", "menu"}
+
+
+def _only_part_of(query: str, text: str) -> bool:
+    """True when the screen text holds just some of the important words asked for."""
+    brands = brand_tokens(query)
+    if brands and brands <= brand_tokens(text or ""):
+        return False  # "Microsoft" alone identifies "Login with Microsoft"
+    want = set(normalize_ocr_query(query).split()) - _FILLER_WORDS
+    have = set(normalize_ocr_query(text or "").split()) - _FILLER_WORDS
+    return bool(have) and have < want
+
+
 def rank_targets(query: str, elements: Sequence[ScreenElement]) -> ResolveResult:
     """Pure ranking used by tests and by the live resolver."""
     expanded = expand_click_query(query)
@@ -43,6 +58,16 @@ def rank_targets(query: str, elements: Sequence[ScreenElement]) -> ResolveResult
         out.score = ranked.confidence
         out.method = _method_for(out.element)
         return out
+    if ranked.best and _only_part_of(expanded, ranked.best.element.text):
+        # "Login" on screen is not "Login with Microsoft"
+        branded = unique_brand_element(expanded, elements)
+        if branded is None:
+            out.element = ranked.best.element
+            out.score = ranked.best.score
+            out.method = _method_for(out.element)
+            out.weak = True
+            out.message = ranked.message
+            return out
     if is_auto_click(ranked) and ranked.best:
         out.element = ranked.best.element
         out.score = ranked.best.score
@@ -65,12 +90,50 @@ def rank_targets(query: str, elements: Sequence[ScreenElement]) -> ResolveResult
     return out
 
 
+def _settle(ranked: ResolveResult, near, region, for_input: bool, vision, frame) -> ResolveResult:
+    """Use the recorded position, or the presence of an input box, to settle equal matches."""
+    if not ranked.ambiguous:
+        return ranked
+    top = [m for m in ranked.matches if m.score >= ranked.matches[0].score - 0.06]
+    pick = None
+    if for_input:
+        edits = [m for m in top if m.element.source == "ACCESSIBILITY" and m.element.type == "input"]
+        if not edits and hasattr(vision, "find_input_box"):
+            edits = [
+                m for m in top
+                if vision.find_input_box(
+                    m.element.x, m.element.y, m.element.width, m.element.height, frame
+                )
+            ]
+        if len(edits) == 1:
+            pick = edits[0]
+    if pick is None and near is not None:
+        left = int((region or {}).get("left") or 0)
+        up = int((region or {}).get("top") or 0)
+        pick = min(
+            top,
+            key=lambda m: abs(m.element.center[0] + left - near[0])
+            + abs(m.element.center[1] + up - near[1]),
+        )
+    if pick is not None:
+        ranked.element = pick.element
+        ranked.score = pick.score
+        ranked.method = _method_for(pick.element)
+        ranked.candidates = [pick.element]
+        ranked.ambiguous = False
+        ranked.weak = False
+    return ranked
+
+
 def resolve_click_target(
     query: str,
     vision: Any,
     frame=None,
     *,
     exclude_ids: Optional[Set[str]] = None,
+    near: Optional[tuple] = None,
+    region: Optional[dict] = None,
+    for_input: bool = False,
 ) -> ResolveResult:
     """Try accessibility, then the OCR screen model, then vision.locate."""
     expanded = expand_click_query(query)
@@ -84,7 +147,7 @@ def resolve_click_target(
     except Exception:
         a11y = []
     if a11y:
-        ranked = rank_targets(expanded, a11y)
+        ranked = _settle(rank_targets(expanded, a11y), near, region, for_input, vision, frame)
         out.strategies[-1] = "accessibility"
         if ranked.element and not ranked.weak and not ranked.ambiguous:
             ranked.strategies = list(out.strategies)
@@ -100,7 +163,7 @@ def resolve_click_target(
         state = ScreenAnalyzer(vision).analyze(frame, extra_elements=a11y, include_accessibility=False)
         out.state = state
         live = [e for e in state.elements if e.id not in skip]
-        ranked = rank_targets(expanded, live)
+        ranked = _settle(rank_targets(expanded, live), near, region, for_input, vision, frame)
         out.matches = ranked.matches
         out.candidates = ranked.candidates
         if ranked.ambiguous:
@@ -142,7 +205,10 @@ def resolve_click_target(
                 out.element = el
                 out.method = "vision"
                 out.score = max(float(det.confidence or 0.8), 0.8)
-                out.weak = False
+                wanted = normalize_ocr_query(expanded or query)
+                out.weak = wanted not in normalize_ocr_query(el.text) and not (
+                    brand_tokens(wanted) and brand_tokens(wanted) <= brand_tokens(el.text)
+                )
                 out.candidates = [el] + [c for c in out.candidates if c.id != el.id]
                 return out
 

@@ -17,9 +17,9 @@ _TASK_START = re.compile(
     re.I,
 )
 _TASK_END = re.compile(r"^(done|finish(ed)?|that's all|thats all|end task|complete)$", re.I)
-_STOP = re.compile(r"^(dai\s+)?stop(\s+now)?$|^cancel( task)?$|^emergency stop$", re.I)
+_STOP = re.compile(r"^((dai|ai)\s+)?stop(\s+now)?$|^cancel( task)?$|^emergency stop$", re.I)
 _GO_URL = re.compile(
-    r"\b(?:go to|open|visit|navigate(?: to)?|search)\s+(?:https?://)?(?P<host>[\w.-]+\.[\w.-]+)\b",
+    r"\b(?:go to|open|visit|navigate(?: to)?|search)\s+(?P<scheme>https?://)?(?P<host>[\w.-]+\.[\w.-]+)\b",
     re.I,
 )
 _REF = re.compile(
@@ -83,7 +83,7 @@ class CommandInterpreter:
         if host and not re.search(r"\bclick\b", raw):
             url = host.group("host").strip().rstrip(".")
             if not url.startswith("http"):
-                url = "https://" + url
+                url = (host.group("scheme") or "https://").lower() + url
             result.actions.append(
                 ComputerAction(type="OPEN_URL", parameters={"url": url}, spoken=raw, confidence=0.93)
             )
