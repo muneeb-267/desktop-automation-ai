@@ -43,10 +43,10 @@ _HTML = """<!DOCTYPE html>
 </head>
 <body>
   <div class="card">
-    <h1>DAI · Google mic</h1>
-    <p>Keep this window open. Chrome hears you while DAI sleeps and after wakeup.</p>
+    <h1>AI · Google mic</h1>
+    <p>Keep this window open. Chrome hears you while AI sleeps and after wakeup.</p>
     <div id="status">Starting…</div>
-    <div id="heard">Say “DAI wakeup”</div>
+    <div id="heard">Say “AI” or “AI, open Chrome”</div>
     <button id="retry" type="button">Start mic</button>
   </div>
   <script>
@@ -57,15 +57,36 @@ _HTML = """<!DOCTYPE html>
     let recognition = null;
     let stopped = false;
     let lastPartialAt = 0;
+    let running = false;
+    let lastEventAt = Date.now();
+    let networkErrors = 0;
+    let missedPosts = 0;
 
     async function post(payload) {
       try {
-        await fetch("/event", {
+        const res = await fetch("/event", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify(payload)
         });
-      } catch (err) {}
+        missedPosts = 0;
+        const reply = await res.json();
+        if (reply && reply.restart) startRec();
+      } catch (err) {
+        // The app was closed: do not keep holding the microphone.
+        missedPosts += 1;
+        if (missedPosts > 15) {
+          stopped = true;
+          if (recognition) { try { recognition.abort(); } catch (e) {} }
+          window.close();
+        }
+      }
+    }
+
+    function setMic(on) {
+      running = on;
+      lastEventAt = Date.now();
+      post({kind: on ? "ready" : "off"});
     }
 
     function startRec() {
@@ -74,20 +95,32 @@ _HTML = """<!DOCTYPE html>
         post({kind: "error", error: "no-speech-api"});
         return;
       }
-      if (recognition) {
-        try { recognition.onend = null; recognition.stop(); } catch (e) {}
-      }
+      const old = recognition;
       const rec = new SpeechRec();
       recognition = rec;
+      running = false;
+      lastEventAt = Date.now();
+      if (old) {
+        try { old.abort(); } catch (e) {}
+      }
       rec.continuous = true;
       rec.interimResults = true;
       rec.maxAlternatives = 5;
-      rec.lang = "en-US";
+      rec.lang = "__LANG__";
       rec.onstart = function () {
+        if (rec !== recognition) return;
         statusEl.textContent = "Google mic is on";
-        post({kind: "ready"});
+        setMic(true);
+      };
+      rec.onspeechstart = function () {
+        if (rec !== recognition) return;
+        lastEventAt = Date.now();
+        post({kind: "speech"});
       };
       rec.onresult = function (event) {
+        if (rec !== recognition) return;
+        lastEventAt = Date.now();
+        networkErrors = 0;
         let interim = "";
         for (let i = event.resultIndex; i < event.results.length; i++) {
           const result = event.results[i];
@@ -114,22 +147,21 @@ _HTML = """<!DOCTYPE html>
         }
       };
       rec.onerror = function (event) {
+        if (rec !== recognition) return;
         const err = (event && event.error) || "error";
         statusEl.textContent = "Mic: " + err;
-        if (err === "not-allowed" || err === "service-not-allowed") {
-          post({kind: "error", error: err});
-        }
+        if (err === "network") networkErrors += 1;
+        post({kind: "error", error: err, count: networkErrors});
       };
       rec.onend = function () {
+        if (rec !== recognition) return;
+        setMic(false);
         if (stopped) return;
         statusEl.textContent = "Restarting Google mic…";
         setTimeout(function () {
-          if (!stopped) {
-            try { rec.start(); } catch (e) {
-              setTimeout(startRec, 400);
-            }
-          }
-        }, 180);
+          if (stopped || rec !== recognition) return;
+          startRec();
+        }, networkErrors ? 1000 : 150);
       };
       try {
         rec.start();
@@ -143,7 +175,13 @@ _HTML = """<!DOCTYPE html>
       startRec();
     });
     startRec();
-    setInterval(function () { post({kind: "ping"}); }, 5000);
+    // Chrome can stop listening without telling the page. Restart it when that happens.
+    setInterval(function () {
+      post({kind: "ping"});
+      if (stopped) return;
+      const quiet = Date.now() - lastEventAt;
+      if ((!running && quiet > 4000) || (running && quiet > 30000)) startRec();
+    }, 1000);
   </script>
 </body>
 </html>
@@ -162,9 +200,13 @@ class DaiChromeThread(QThread):
     engine_ready = pyqtSignal()
     failed = pyqtSignal(str)
     status = pyqtSignal(str)
+    mic_changed = pyqtSignal(bool)  # True only while Chrome is really listening
+    speech_started = pyqtSignal()
 
-    def __init__(self, parent=None, host: str = "127.0.0.1", port: int = 8766) -> None:
+    def __init__(self, parent=None, host: str = "127.0.0.1", port: int = 8766,
+                 language: str = "en-IN") -> None:
         super().__init__(parent)
+        self.language = language
         self.host = host
         self.port = port
         self._stop = False
@@ -173,6 +215,24 @@ class DaiChromeThread(QThread):
         self._server: Optional[ThreadingHTTPServer] = None
         self._proc: Optional[subprocess.Popen] = None
         self._ready_emitted = False
+        self.mic_on = False
+        self.last_sound = 0.0
+        self._last_seen = 0.0
+        self._off_since = time.monotonic()
+        self._restart = threading.Event()
+
+    def _set_mic(self, on: bool) -> None:
+        if on == self.mic_on:
+            return
+        self.mic_on = on
+        if not on:
+            self._off_since = time.monotonic()
+        self.mic_changed.emit(on)
+
+    def refresh_mic(self) -> None:
+        """Start a fresh Google session (used when the user taps the pill)."""
+        self._set_mic(False)
+        self._restart.set()
 
     def stop(self) -> None:
         self._stop = True
@@ -219,24 +279,48 @@ class DaiChromeThread(QThread):
             self._shutdown_server()
             return
 
-        deadline = time.monotonic() + 18
-        last_ping = time.monotonic()
+        started = time.monotonic()
+        self._last_seen = 0.0  # last message from the page
+        self._off_since = started
+        relaunches = 0
         while not self._stop:
             try:
                 item = self._q.get(timeout=0.25)
             except queue.Empty:
-                if self._proc is not None and self._proc.poll() is not None:
-                    self.failed.emit("Chrome Google-mic window closed.")
-                    break
-                if not self._ready_emitted and time.monotonic() > deadline:
-                    self.failed.emit(
-                        "Chrome did not start the Google mic. Click Allow, or Start mic."
-                    )
-                    break
-                continue
+                item = {}
+            now = time.monotonic()
             kind = str(item.get("kind") or "")
             if kind == "stop":
                 break
+            if kind:
+                self._last_seen = now
+
+            silent_page = now - (self._last_seen or started)
+            exited = self._proc is not None and self._proc.poll() is not None
+            # Chrome may hand the page to a process that is already open, so an exit
+            # only matters when the page has also gone quiet.
+            if (exited and silent_page > 6) or silent_page > 20:
+                if relaunches >= 2:
+                    self.failed.emit("Chrome Google-mic window closed.")
+                    break
+                relaunches += 1
+                self._set_mic(False)
+                self.status.emit("Restarting the Google mic…")
+                self._kill_chrome()
+                try:
+                    self._start_chrome(chrome)
+                except Exception as exc:
+                    self.failed.emit(str(exc))
+                    break
+                started = self._off_since = now
+                self._last_seen = 0.0
+                continue
+            if not self.mic_on and now - self._off_since > 18:
+                self.failed.emit(
+                    "The Google mic did not start. Using the offline mic instead."
+                )
+                break
+
             if kind == "error":
                 err = str(item.get("error") or "error")
                 if err in ("not-allowed", "service-not-allowed"):
@@ -247,17 +331,28 @@ class DaiChromeThread(QThread):
                 if err == "no-speech-api":
                     self.failed.emit("This browser cannot use Google speech. Install Chrome.")
                     break
+                if err == "network" and int(item.get("count") or 0) >= 3:
+                    self.failed.emit("No internet for Google speech. Using the offline mic.")
+                    break
                 continue
-            if kind in ("ready", "ping"):
-                last_ping = time.monotonic()
-                if kind == "ready" and not self._ready_emitted:
+            if kind == "ready":
+                relaunches = 0
+                self._set_mic(True)
+                if not self._ready_emitted:
                     self._ready_emitted = True
                     self.engine_ready.emit()
-                    self.status.emit("Google mic ready — say DAI wakeup, then keep speaking")
+                continue
+            if kind == "off":
+                self._set_mic(False)
+                continue
+            if kind == "speech":
+                self.last_sound = now
+                self.speech_started.emit()
                 continue
             if kind == "partial":
                 text = " ".join(str(item.get("text") or "").split())
                 if text:
+                    self.last_sound = now
                     self.heard_partial.emit(text)
                 continue
             if kind == "final":
@@ -268,15 +363,15 @@ class DaiChromeThread(QThread):
                     if cleaned:
                         alts.append(cleaned)
                 if text:
+                    self.last_sound = now
                     self.heard_final.emit(text, alts)
                 continue
-            _ = last_ping
 
         self._kill_chrome()
         self._shutdown_server()
 
     def _start_server(self) -> None:
-        html = _HTML.encode("utf-8")
+        html = _HTML.replace("__LANG__", self.language).encode("utf-8")
         q = self._q
         thread = self
 
@@ -317,6 +412,9 @@ class DaiChromeThread(QThread):
                     if not thread._stop:
                         q.put(payload)
                     body = b'{"ok":true}'
+                    if thread._restart.is_set():
+                        thread._restart.clear()
+                        body = b'{"ok":true,"restart":true}'
                     self.send_response(200)
                     self.send_header("Content-Type", "application/json")
                     self.send_header("Content-Length", str(len(body)))
@@ -366,7 +464,7 @@ class DaiChromeThread(QThread):
             return 12, 720
 
     def _start_chrome(self, chrome: str) -> None:
-        profile = Path(tempfile.gettempdir()) / "automate-ai-dai-chrome"
+        profile = Path(tempfile.gettempdir()) / "automate-ai-dai-chrome-v2"
         profile.mkdir(parents=True, exist_ok=True)
         url = f"http://{self.host}:{self.port}/"
         pos_x, pos_y = self._chrome_corner()
@@ -378,6 +476,10 @@ class DaiChromeThread(QThread):
                 "--disable-features=TranslateUI",
                 "--autoplay-policy=no-user-gesture-required",
                 "--use-fake-ui-for-media-stream",
+                # Keep listening while the window is small, covered or off-screen
+                "--disable-background-timer-throttling",
+                "--disable-renderer-backgrounding",
+                "--disable-backgrounding-occluded-windows",
                 "--no-first-run",
                 "--no-default-browser-check",
                 "--disable-session-crashed-bubble",
@@ -417,7 +519,7 @@ def set_dai_chrome_minimized(minimized: bool) -> int:
         buf = ctypes.create_unicode_buffer(length + 1)
         user32.GetWindowTextW(hwnd, buf, length + 1)
         title = buf.value or ""
-        if "DAI Google Mic" in title:
+        if "DAI Google Mic" in title or "AI Google Mic" in title:
             found.append(hwnd)
         return True
 

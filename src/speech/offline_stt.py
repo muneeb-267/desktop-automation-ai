@@ -130,16 +130,82 @@ def ensure_offline_packages(status_cb: Optional[Callable[[str], None]] = None) -
     emit("Offline mic packages installed.")
 
 
+def process_vosk_stream(
+    read_chunk_fn: Callable[[], bytes],
+    rec: Any,
+    *,
+    seconds: float = 30.0,
+    silence_seconds: float = 1.8,
+    start_timeout: float = 8.0,
+    status_cb: Optional[Callable[[str], None]] = None,
+) -> str:
+    """Read chunks from read_chunk_fn, process via rec, and wait for silence_seconds after speech begins."""
+    import time
+
+    emit = status_cb or (lambda _m: None)
+    now = time.time()
+    deadline = now + max(1.0, float(seconds))
+    start_deadline = now + max(0.1, float(start_timeout))
+    speech_started = False
+    last_speech_at: Optional[float] = None
+    accumulated_chunks = []
+    last_partial = ""
+
+    while time.time() < deadline:
+        t_curr = time.time()
+        if not speech_started and t_curr > start_deadline:
+            raise TimeoutError("Didn’t catch speech within start timeout. Speak clearly or type.")
+
+        raw = read_chunk_fn()
+        if not raw:
+            time.sleep(0.01)
+            continue
+
+        accepted = rec.AcceptWaveform(raw)
+        if accepted:
+            payload = json.loads(rec.Result() or "{}")
+            chunk_text = " ".join(str(payload.get("text") or "").split())
+            if chunk_text:
+                accumulated_chunks.append(chunk_text)
+                speech_started = True
+                last_speech_at = t_curr
+                emit(f"Hearing: {' '.join(accumulated_chunks)}")
+        else:
+            partial = json.loads(rec.PartialResult() or "{}").get("partial") or ""
+            if partial:
+                speech_started = True
+                last_speech_at = t_curr
+                if partial != last_partial:
+                    last_partial = partial
+                    full_preview = (" ".join(accumulated_chunks) + " " + partial).strip()
+                    emit(f"Hearing: {full_preview}")
+
+        # Once speech has started, stop only after silence_seconds of silence
+        if speech_started and last_speech_at is not None:
+            if (t_curr - last_speech_at) >= silence_seconds:
+                break
+
+    payload = json.loads(rec.FinalResult() or "{}")
+    final_text = " ".join(str(payload.get("text") or "").split())
+    if final_text:
+        accumulated_chunks.append(final_text)
+
+    full_result = " ".join(accumulated_chunks).strip()
+    if not full_result:
+        raise RuntimeError("Didn’t catch speech. Say AI wakeup, then your command.")
+    return full_result
+
+
 def listen_utterance(
     model_dir: Path,
     *,
-    seconds: float = 6.0,
+    seconds: float = 30.0,
+    silence_seconds: float = 1.8,
+    start_timeout: float = 8.0,
     samplerate: int = 16000,
     status_cb: Optional[Callable[[str], None]] = None,
 ) -> str:
-    """Capture one phrase offline (for the Speak button)."""
-    import time
-
+    """Capture one phrase offline with continuous listening until a silence window."""
     emit = status_cb or (lambda _m: None)
     try:
         from vosk import KaldiRecognizer, Model
@@ -156,29 +222,19 @@ def listen_utterance(
     model = Model(str(path))
     rec = KaldiRecognizer(model, 16000)
     rec.SetWords(False)
-    deadline = time.time() + max(2.5, float(seconds))
-    last_partial = ""
+
     from src.speech.mic_device import open_best_input_stream, read_vosk_chunk
 
     stream, cap_rate, channels = open_best_input_stream(sd)
     try:
-        while time.time() < deadline:
-            raw = read_vosk_chunk(stream, cap_rate, channels)
-            if rec.AcceptWaveform(raw):
-                payload = json.loads(rec.Result() or "{}")
-                text = " ".join(str(payload.get("text") or "").split())
-                if text:
-                    return text
-            else:
-                partial = json.loads(rec.PartialResult() or "{}").get("partial") or ""
-                if partial and partial != last_partial:
-                    last_partial = partial
-                    emit(f"Hearing: {partial}")
-        payload = json.loads(rec.FinalResult() or "{}")
-        text = " ".join(str(payload.get("text") or "").split())
-        if not text:
-            raise RuntimeError("Didn’t catch speech. Say DAI wakeup, then your command.")
-        return text
+        return process_vosk_stream(
+            lambda: read_vosk_chunk(stream, cap_rate, channels),
+            rec,
+            seconds=seconds,
+            silence_seconds=silence_seconds,
+            start_timeout=start_timeout,
+            status_cb=emit,
+        )
     finally:
         try:
             stream.stop()

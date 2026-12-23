@@ -74,10 +74,19 @@ _HTML = """<!DOCTYPE html>
     const SpeechRec = window.SpeechRecognition || window.webkitSpeechRecognition;
     let sent = false;
     let recognition = null;
+    let speechStarted = false;
+    let silenceTimer = null;
+    let startTimer = null;
+    let maxPhraseTimer = null;
+    let accumulatedFinal = "";
+    let lastInterim = "";
 
     async function postResult(payload) {
       if (sent) return;
       sent = true;
+      if (silenceTimer) clearTimeout(silenceTimer);
+      if (startTimer) clearTimeout(startTimer);
+      if (maxPhraseTimer) clearTimeout(maxPhraseTimer);
       try {
         await fetch("/result", {
           method: "POST",
@@ -89,8 +98,22 @@ _HTML = """<!DOCTYPE html>
       setTimeout(() => { try { window.close(); } catch (e) {} }, 450);
     }
 
+    async function postInterim(text) {
+      try {
+        await fetch("/interim", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ text: text }),
+        });
+      } catch (e) {}
+    }
+
     function start() {
       sent = false;
+      speechStarted = false;
+      accumulatedFinal = "";
+      lastInterim = "";
+
       if (!SpeechRec) {
         statusEl.textContent = "Speech API unavailable in this browser";
         heardEl.textContent = "Open this page in Google Chrome.";
@@ -98,38 +121,78 @@ _HTML = """<!DOCTYPE html>
         return;
       }
       recognition = new SpeechRec();
-      recognition.lang = "en-US";
+      recognition.lang = "en-IN";
       recognition.interimResults = true;
       recognition.maxAlternatives = 3;
-      recognition.continuous = false;
+      recognition.continuous = true;
+
+      // Start timeout: if user says nothing within 8s
+      startTimer = setTimeout(() => {
+        if (!speechStarted && !sent) {
+          postResult({ ok: false, error: "no-speech" });
+        }
+      }, 8000);
+
+      // Max phrase limit: 30s
+      maxPhraseTimer = setTimeout(() => {
+        if (!sent) {
+          const full = (accumulatedFinal + " " + lastInterim).trim();
+          if (full) postResult({ ok: true, text: full });
+          else postResult({ ok: false, error: "timeout" });
+        }
+      }, 30000);
 
       recognition.onstart = () => {
-        statusEl.textContent = "Speak now…";
+        statusEl.textContent = "Speak now… (listening)";
         heardEl.textContent = "Listening…";
       };
       recognition.onresult = (event) => {
+        speechStarted = true;
+        if (startTimer) { clearTimeout(startTimer); startTimer = null; }
+
         let interim = "";
-        let finalText = "";
         for (let i = event.resultIndex; i < event.results.length; i++) {
-          const t = event.results[i][0].transcript;
-          if (event.results[i].isFinal) finalText += t;
-          else interim += t;
+          const res = event.results[i];
+          const t = res[0] ? res[0].transcript : "";
+          if (res.isFinal) {
+            accumulatedFinal += (accumulatedFinal ? " " : "") + t.trim();
+          } else {
+            interim += t;
+          }
         }
-        heardEl.textContent = (finalText || interim || "").trim() || "Listening…";
-        if (finalText.trim()) {
-          statusEl.textContent = "Transcribed";
-          postResult({ ok: true, text: finalText.trim() });
+        lastInterim = interim;
+        const currentDisplay = (accumulatedFinal + " " + interim).trim();
+        heardEl.textContent = currentDisplay || "Listening…";
+        if (currentDisplay) {
+          postInterim(currentDisplay);
         }
+
+        // Reset silence timer on every speech event — wait 1.8s of silence after speech before closing
+        if (silenceTimer) clearTimeout(silenceTimer);
+        silenceTimer = setTimeout(() => {
+          const finalCandidate = (accumulatedFinal + " " + lastInterim).trim();
+          if (finalCandidate) {
+            statusEl.textContent = "Transcribed";
+            postResult({ ok: true, text: finalCandidate });
+          }
+        }, 1800);
       };
       recognition.onerror = (event) => {
         const err = event.error || "error";
         statusEl.textContent = "Mic issue: " + err;
         heardEl.textContent = "You can type the command in Automate AI instead.";
-        postResult({ ok: false, error: err });
+        if (err === "not-allowed" || err === "service-not-allowed") {
+          postResult({ ok: false, error: err });
+        }
       };
       recognition.onend = () => {
-        if (!sent) {
-          postResult({ ok: false, error: "no-speech" });
+        if (sent) return;
+        const currentText = (accumulatedFinal + " " + lastInterim).trim();
+        if (currentText && speechStarted) {
+          postResult({ ok: true, text: currentText });
+        } else if (!speechStarted) {
+          // Auto-restart if browser unexpectedly ended before speech
+          try { recognition.start(); } catch (e) {}
         }
       };
       try {
@@ -169,10 +232,13 @@ class BrowserSpeechBridge:
     def listen(
         self,
         *,
-        timeout: float = 14.0,
+        timeout: float = 30.0,
+        silence_seconds: float = 1.8,
+        start_timeout: float = 8.0,
         status_cb: Optional[Callable[[str], None]] = None,
         open_browser: bool = True,
     ) -> str:
+        self._status_cb = status_cb
         emit = status_cb or (lambda _m: None)
         self._result = None
         self._event.clear()
@@ -201,6 +267,21 @@ class BrowserSpeechBridge:
                 path = urlparse(self.path).path
                 length = int(self.headers.get("Content-Length") or 0)
                 raw = self.rfile.read(length) if length else b"{}"
+                if path == "/interim":
+                    try:
+                        payload = json.loads(raw.decode("utf-8") or "{}")
+                    except Exception:
+                        payload = {}
+                    text = str(payload.get("text") or "").strip()
+                    if text and bridge._status_cb:
+                        bridge._status_cb(f"Listening: {text}")
+                    body = b'{"ok":true}'
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
                 if path == "/result":
                     try:
                         payload = json.loads(raw.decode("utf-8") or "{}")

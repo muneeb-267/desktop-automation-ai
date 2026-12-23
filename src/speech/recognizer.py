@@ -23,14 +23,23 @@ class SpeechService:
         speech_cfg = self.config.get("speech", {})
         self.engine = str(speech_cfg.get("engine", "auto")).lower()
         self.ambient_seconds = float(speech_cfg.get("ambient_seconds", 0.08))
-        self.phrase_time_limit = float(speech_cfg.get("phrase_time_limit", 3.5))
-        self.listen_timeout = float(speech_cfg.get("listen_timeout", 3.5))
+
+        # Configurable utterance timing
+        self.silence_seconds = float(speech_cfg.get("silence_seconds", speech_cfg.get("pause_threshold", 1.8)))
+        self.max_phrase_seconds = float(speech_cfg.get("max_phrase_seconds", speech_cfg.get("phrase_time_limit", 30.0)))
+        self.start_timeout_seconds = float(speech_cfg.get("start_timeout_seconds", speech_cfg.get("listen_timeout", 8.0)))
+        self.phrase_time_limit = self.max_phrase_seconds
+        self.listen_timeout = self.start_timeout_seconds
+
         self.energy_threshold = int(speech_cfg.get("energy_threshold", 120))
         self.mic_sensitivity = float(speech_cfg.get("mic_sensitivity", 0.9))
-        self.pause_threshold = float(speech_cfg.get("pause_threshold", 0.35))
-        self.non_speaking_duration = float(speech_cfg.get("non_speaking_duration", 0.2))
+        self.pause_threshold = self.silence_seconds
+        self.non_speaking_duration = min(
+            float(speech_cfg.get("non_speaking_duration", 1.5)),
+            max(0.2, self.pause_threshold - 0.2),
+        )
         self.language = str(speech_cfg.get("language", "en-US"))
-        self.browser_timeout = float(speech_cfg.get("browser_timeout", 14))
+        self.browser_timeout = float(speech_cfg.get("browser_timeout", max(22.0, self.max_phrase_seconds)))
         self.cloud_prefer = str(speech_cfg.get("cloud_stt", "auto")).lower()
         self._available = True  # browser path always usable when Chrome exists
         self._sr = None
@@ -39,6 +48,18 @@ class SpeechService:
         self._warmed = False
         self._last_error = ""
         self._last_backend = ""
+
+        wake_w = speech_cfg.get("wake_word")
+        if wake_w:
+            from src.speech.wake import set_agent_name
+            set_agent_name(str(wake_w))
+        aliases = speech_cfg.get("wake_aliases")
+        if aliases and isinstance(aliases, list):
+            from src.speech.wake import set_wake_aliases
+            set_wake_aliases(aliases)
+        self.wake_word_required = bool(speech_cfg.get("wake_word_required", True))
+        self.active_timeout_seconds = float(speech_cfg.get("active_timeout_seconds", 6.0))
+
         try:
             import speech_recognition as sr
 
@@ -211,14 +232,25 @@ class SpeechService:
         if not resolve_model_path(model_dir):
             raise RuntimeError("Offline speech model not installed yet.")
         emit("Listening offline… speak now")
-        return listen_utterance(model_dir, seconds=6.0, status_cb=emit)
+        return listen_utterance(
+            model_dir,
+            seconds=self.max_phrase_seconds,
+            silence_seconds=self.silence_seconds,
+            start_timeout=self.start_timeout_seconds,
+            status_cb=emit,
+        )
 
     def _listen_browser(self, emit) -> str:
         bridge = BrowserSpeechBridge(
             host=str(self.config.get("speech", {}).get("bridge_host", "127.0.0.1")),
             port=int(self.config.get("speech", {}).get("bridge_port", 8765)),
         )
-        return bridge.listen(timeout=self.browser_timeout, status_cb=emit)
+        return bridge.listen(
+            timeout=self.browser_timeout,
+            silence_seconds=self.silence_seconds,
+            start_timeout=self.start_timeout_seconds,
+            status_cb=emit,
+        )
 
     def _listen_microphone(self, emit) -> str:
         if not self.mic_available:
