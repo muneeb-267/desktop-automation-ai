@@ -3,7 +3,17 @@
 
 from __future__ import annotations
 
+import os
 import sys
+from pathlib import Path
+
+import PyQt5
+
+# Some Windows PCs cannot locate Qt's "windows" plugin by themselves, so point to it.
+_QT_PLUGINS = Path(PyQt5.__file__).resolve().parent / "Qt5" / "plugins"
+if (_QT_PLUGINS / "platforms").is_dir():
+    os.environ["QT_PLUGIN_PATH"] = str(_QT_PLUGINS)
+    os.environ["QT_QPA_PLATFORM_PLUGIN_PATH"] = str(_QT_PLUGINS / "platforms")
 
 from PyQt5.QtCore import Qt, QTimer
 from PyQt5.QtWidgets import QApplication
