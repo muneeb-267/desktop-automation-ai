@@ -7,6 +7,7 @@ from dataclasses import asdict, dataclass, field
 from typing import Any, Dict, List, Optional
 
 from src.nlp.engine import ParsedCommand, _fill_empty_clicks_after_search
+from src.agent.sensitive import is_sensitive_request
 from src.vision.search_result import (
     FIRST_RESULT_ELEMENT,
     first_result_entities,
@@ -35,6 +36,9 @@ def _title_for(intent: str, entities: Dict[str, Any]) -> str:
     seconds = entities.get("seconds", 1)
     if intent == "open_app":
         return f"Open {app or 'application'}"
+    if intent == "open_url":
+        url = str(entities.get("url") or query or "").strip()
+        return f"Open {url or 'website'}"
     if intent == "open_file":
         return f"Open {query or app or 'file / folder'}"
     if intent == "search_web":
@@ -53,6 +57,8 @@ def _title_for(intent: str, entities: Dict[str, Any]) -> str:
         shown = text if len(text) < 40 else text[:37] + "…"
         return f'Type “{shown}”' if shown else "Type text"
     if intent == "fill_form":
+        if is_sensitive_request(str(entities.get("field") or "")):
+            text = "••••"
         return f'Fill {entities.get("field") or "field"} with “{text}”'
     if intent == "press_key":
         return f'Press {entities.get("key") or "enter"}'
@@ -66,10 +72,17 @@ def _title_for(intent: str, entities: Dict[str, Any]) -> str:
         return f"Move {entities.get('source') or 'file'} → {entities.get('destination') or 'destination'}"
     if intent == "run_workflow":
         return f"Run workflow “{entities.get('workflow') or ''}”"
+    if intent == "close_app":
+        target = "the active window" if app == "__focused__" else (app or "application")
+        return f"Close {target}"
+    if intent == "close_tab":
+        return "Close current tab"
     if intent == "minimize_window":
-        return "Minimize Automate AI (DAI keeps listening)"
+        target = f"{app} window" if app and app != "__focused__" else "window"
+        return f"Minimize {target}"
     if intent == "restore_window":
-        return "Restore Automate AI window"
+        target = f"{app} window" if app and app != "__focused__" else "window"
+        return f"Restore {target}"
     if intent == "inspect_screen":
         return "Inspect screen (OCR / vision)"
     if intent == "verify_screen":
@@ -83,10 +96,12 @@ def _estimate(intent: str, entities: Dict[str, Any]) -> float:
             return float(entities.get("seconds") or 1)
         except (TypeError, ValueError):
             return 1.0
-    if intent in ("open_app", "open_file", "search_web"):
+    if intent in ("open_app", "open_file", "open_url", "search_web"):
         return 1.6
     if intent in ("click_text", "click_button", "inspect_screen", "verify_screen"):
         return 1.1
+    if intent in ("close_app", "close_tab", "minimize_window", "restore_window"):
+        return 0.8
     if intent in ("copy_file", "move_file"):
         return 0.8
     return 0.6
@@ -141,9 +156,22 @@ class CommandPlanner:
         steps = self._expand(parsed, raw)
         confidence = float(parsed.confidence or 0.0)
         unknown = parsed.intent == "unknown" or not steps
-        suggestions = suggest_commands(raw) if unknown or confidence < self.min_confidence else []
+        unresolved = str((parsed.entities or {}).get("unresolved_open") or "").strip()
+        if unresolved:
+            suggestions = [
+                f"Search Google for {unresolved}",
+                f"Open {unresolved} file",
+                f"Open {unresolved} image",
+                f"Open {unresolved} folder",
+            ]
+        else:
+            suggestions = suggest_commands(raw) if unknown or confidence < self.min_confidence else []
         if unknown and not any(s.intent != "unknown" for s in steps):
-            summary = "I could not fully understand that goal."
+            summary = (
+                f"I'm not sure whether “{unresolved}” is a website, app, or file."
+                if unresolved
+                else "I could not fully understand that goal."
+            )
             return ActionPlan(
                 raw_text=raw,
                 intent="unknown",
@@ -151,6 +179,24 @@ class CommandPlanner:
                 summary=summary,
                 steps=[],
                 suggestions=suggestions or SUGGESTIONS[:5],
+                mode=self.mode,
+                estimated_s=0.0,
+                needs_clarification=True,
+                parsed=parsed.to_dict(),
+            )
+        unclear = [
+            str((s.get("entities") or {}).get("unrecognized") or "")
+            for s in parsed.steps or []
+            if s.get("intent") == "unknown"
+        ]
+        if unclear:
+            return ActionPlan(
+                raw_text=raw,
+                intent=parsed.intent,
+                confidence=min(confidence, 0.3),
+                summary="I did not understand this part: " + ", ".join(f"“{u}”" for u in unclear),
+                steps=steps,
+                suggestions=suggestions or suggest_commands(raw),
                 mode=self.mode,
                 estimated_s=0.0,
                 needs_clarification=True,

@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+import difflib
 import re
 from dataclasses import asdict, dataclass, field
 from typing import Any, Dict, List, Optional, Tuple
+from urllib.parse import quote_plus
 
+from src.automation.engine import find_installed_app
+from src.config import load_websites_map
 from src.speech.wake import clean_spoken_command
 from src.vision.search_result import (
     first_result_entities,
@@ -39,10 +43,11 @@ class ParsedCommand:
 _APP_ALIASES = {
     "chrome": "chrome",
     "google chrome": "chrome",
-    "google": "google",
     "browser": "chrome",
     "firefox": "firefox",
     "edge": "msedge",
+    "msedge": "msedge",
+    "microsoft edge": "msedge",
     "notepad": "notepad",
     "calculator": "calculator",
     "calc": "calculator",
@@ -53,9 +58,193 @@ _APP_ALIASES = {
     "vscode": "code",
     "vs code": "code",
     "code": "code",
-    "gmail": "gmail",
-    "youtube": "youtube",
+    "powershell": "powershell",
+    "paint": "mspaint",
+    "mspaint": "mspaint",
+    "word": "word",
+    "winword": "word",
+    "excel": "excel",
+    "powerpoint": "powerpoint",
+    "task manager": "task manager",
 }
+
+_FILE_EXT_RE = re.compile(
+    r"\.(?:pdf|docx?|xlsx?|pptx?|txt|png|jpg|jpeg|gif|webp|bmp|svg|csv|zip|rar|7z|mp4|mp3|wav|json|py|md|log)\b",
+    re.I,
+)
+_EXPLICIT_FILE_WORD_RE = re.compile(
+    r"\b(?:file|image|photo|picture|pic|document|folder|directory)\b",
+    re.I,
+)
+_DOMAIN_TARGET_RE = re.compile(
+    r"^(?:https?://)?[\w.-]+\.(?:com|org|net|edu|io|ai|co|pk|uk|dev|app|gov|me)(?:/\S*)?$",
+    re.I,
+)
+_SEARCH_SITE_URLS = {
+    "youtube": "https://www.youtube.com/results?search_query={q}",
+    "github": "https://github.com/search?q={q}",
+    "wikipedia": "https://en.wikipedia.org/wiki/Special:Search?search={q}",
+    "reddit": "https://www.reddit.com/search/?q={q}",
+    "stackoverflow": "https://stackoverflow.com/search?q={q}",
+    "stack overflow": "https://stackoverflow.com/search?q={q}",
+}
+_FORM_FIELD_NAMES = (
+    "username",
+    "password",
+    "email",
+    "name",
+    "phone",
+    "mobile",
+    "address",
+    "city",
+    "country",
+    "subject",
+    "message",
+    "title",
+    "company",
+)
+
+
+# Words that can start a new command after "and" / "then" / ","
+_COMMAND_START_RE = re.compile(
+    r"^(?:open|launch|start|close|quit|exit|search|google|click|tap|type|write|fill|"
+    r"press|hit|scroll|wait|run|copy|move|go to|go back|go forward|visit|minimi[sz]e|"
+    r"maximi[sz]e|restore|refresh|reload|new tab|switch tab|select all|save this|paste here)\b",
+    re.I,
+)
+# Commands that carry free text, where "and" / "," usually belong to that text
+_FREE_TEXT_RE = re.compile(
+    r"^(?:type|write|say|dictate|enter|search|google|click|tap|fill|copy|move|paste|run)\b", re.I
+)
+_JOINER_RE = re.compile(r"\s*,?\s+(?:and\s+then|then|and)\s+|\s*,\s*", re.I)
+
+_PHRASE_KEYS = {
+    "select all": "ctrl+a",
+    "save this": "ctrl+s",
+    "paste here": "ctrl+v",
+}
+_KEY_WORDS = {
+    "esc": "escape",
+    "del": "delete",
+    "return": "enter",
+    "control": "ctrl",
+    "ctl": "ctrl",
+    "windows": "win",
+    "command": "cmd",
+    "spacebar": "space",
+    "pageup": "pageup",
+    "pagedown": "pagedown",
+}
+_MODIFIERS = {"ctrl", "alt", "shift", "cmd", "win"}
+_PLAIN_KEYS = {
+    "enter", "tab", "escape", "space", "backspace", "delete", "insert", "home", "end",
+    "pageup", "pagedown", "up", "down", "left", "right", "capslock", "printscreen",
+} | {f"f{i}" for i in range(1, 13)}
+_NUMBER_WORDS = {
+    "one": 1, "two": 2, "three": 3, "four": 4, "five": 5, "six": 6, "seven": 7, "eight": 8,
+    "nine": 9, "ten": 10, "fifteen": 15, "twenty": 20, "thirty": 30, "a": 1, "an": 1,
+}
+
+
+def parse_key_combo(text: str) -> str:
+    """'press ctrl s' / 'press the down arrow' -> a PyAutoGUI key name, or ""."""
+    low = " ".join((text or "").lower().split()).strip(" .!?")
+    if low in _PHRASE_KEYS:
+        return _PHRASE_KEYS[low]
+    m = re.match(r"^(?:press|hit)\s+(?:the\s+)?(?:key\s+)?(?P<k>.+?)(?:\s+(?:key|button))?$", low)
+    if not m:
+        return ""
+    body = re.sub(r"\bpage\s+(up|down)\b", r"page\1", m.group("k"))
+    body = re.sub(r"\b(?:arrow\s+(up|down|left|right)|(up|down|left|right)\s+arrow)\b",
+                  lambda a: a.group(1) or a.group(2), body)
+    body = re.sub(r"\bplus\b", "+", body)
+    parts = [_KEY_WORDS.get(p, p) for p in re.split(r"[\s+]+", body) if p]
+    if not parts:
+        return ""
+    *mods, last = parts
+    if any(p not in _MODIFIERS for p in mods):
+        return ""
+    if last in _PLAIN_KEYS or (mods and re.fullmatch(r"[a-z0-9]", last)):
+        return "+".join(parts)
+    return ""
+
+
+def parse_wait_seconds(text: str) -> float:
+    low = (text or "").lower()
+    if re.search(r"\bhalf\s+(?:a\s+)?minute\b", low):
+        return 30.0
+    m = re.search(r"\d+(?:\.\d+)?", low)
+    if m:
+        value = float(m.group(0))
+    else:
+        w = re.search(rf"\b({'|'.join(_NUMBER_WORDS)})\s+(?:sec|min)", low)
+        value = float(_NUMBER_WORDS[w.group(1)]) if w else 1.0
+    return value * 60 if re.search(r"\bmin(?:ute)?s?\b", low) else value
+
+
+def split_commands(raw: str) -> List[str]:
+    """Split a sentence into commands without cutting text the user wants typed or searched."""
+    parts: List[str] = []
+    start = 0
+    for m in _JOINER_RE.finditer(raw):
+        current, rest = raw[start:m.start()].strip(), raw[m.end():]
+        if not current or not rest or m.start() < start:
+            continue
+        if current.count('"') % 2:
+            continue
+        if re.match(r"^(?:copy|move)\b", current, re.I) and re.match(r"^paste\b", rest, re.I):
+            continue
+        if not _COMMAND_START_RE.match(rest):
+            if re.match(r"^fill\b", current, re.I) and re.match(r"^\w+(?:\s\w+)?\s+with\s", rest, re.I):
+                parts.append(current)
+                start = m.end()
+                continue
+            if _FREE_TEXT_RE.match(current) or m.group(0).strip() == ",":
+                continue
+        parts.append(current)
+        start = m.end()
+    parts.append(raw[start:].strip())
+    fixed: List[str] = []
+    for part in parts:
+        if fixed and re.match(r"^fill\b", fixed[-1], re.I) and not _COMMAND_START_RE.match(part):
+            part = f"fill {part}"
+        fixed.append(part)
+    return [p for p in fixed if p.strip(" ,.")]
+
+
+def _normalize_bilingual(text: str) -> str:
+    """Normalize Roman-Urdu / postpositional command phrasings into standard verb-first form."""
+    t = " ".join((text or "").split()).strip()
+    if not t:
+        return ""
+    low = t.lower()
+    if re.match(r"^(?:neeche|niche)\s+scroll\s+karo$", low) or re.match(
+        r"^scroll\s+(?:neeche|niche)$", low
+    ):
+        return "scroll down"
+    if re.match(r"^(?:upar|ooper)\s+scroll\s+karo$", low) or re.match(
+        r"^scroll\s+(?:upar|ooper)$", low
+    ):
+        return "scroll up"
+    m_wait = re.match(r"^(?:(?P<n>\d+)\s*(?:sec|seconds?)\s+)?ruko$", low)
+    if m_wait:
+        n = m_wait.group("n") or "1"
+        return f"wait {n} seconds"
+    patterns = (
+        (r"^(?P<x>.+?)\s+(?:kholo|open\s+karo)$", lambda m: f"open {m.group('x').strip()}"),
+        (r"^(?P<x>.+?)\s+(?:band\s+karo|close\s+karo)$", lambda m: f"close {m.group('x').strip()}"),
+        (r"^(?P<x>.+?)\s+(?:search\s+karo|dhoondo)$", lambda m: f"search {m.group('x').strip()}"),
+        (
+            r"^(?P<x>.+?)\s+(?:(?:par|pe)\s+)?click\s+karo$",
+            lambda m: f"click {m.group('x').strip()}",
+        ),
+        (r"^(?P<x>.+?)\s+(?:likho|type\s+karo)$", lambda m: f"type {m.group('x').strip()}"),
+    )
+    for pat, repl in patterns:
+        m = re.match(pat, t, flags=re.I)
+        if m and m.group("x").strip():
+            return repl(m)
+    return t
 
 
 def _fill_empty_clicks_after_search(steps: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
@@ -95,10 +284,19 @@ class NLPEngine:
         spacy_model: str = "en_core_web_sm",
         lazy: bool = True,
         min_confidence: float = 0.45,
+        websites: Optional[Dict[str, str]] = None,
     ) -> None:
         self._spacy_model = spacy_model
         self._lazy = lazy
         self.min_confidence = float(min_confidence)
+        if websites is not None:
+            self.websites: Dict[str, str] = {
+                " ".join(str(k or "").strip().lower().split()): str(v or "").strip()
+                for k, v in websites.items()
+                if k and v
+            }
+        else:
+            self.websites = load_websites_map()
         if not lazy:
             self._ensure_spacy()
             self._ensure_nltk()
@@ -182,54 +380,19 @@ class NLPEngine:
         }
 
     def parse(self, text: str) -> ParsedCommand:
-        raw = clean_spoken_command(text)
+        if re.search(r"\s(?:likho|type\s+karo)\s*$", text or "", re.I):
+            text = _normalize_bilingual(text)
+        raw = _normalize_bilingual(clean_spoken_command(text))
         raw = " ".join(raw.split())
         if not raw:
             return ParsedCommand(raw_text=text, intent="unknown", confidence=0.0)
 
-        # Keep copy/move "… and paste … to …" as one command (do not split on "and")
-        copy_paste = bool(
-            re.search(
-                r"\b(copy|move|paste)\b.+\b(to|into|in)\b",
-                raw,
-                flags=re.I,
-            )
-            or re.search(r"\bcopy\b.+\band\s+paste\b", raw, flags=re.I)
-        )
-
-        # Split on "then" / "and then" / "and" when they join commands (not quoted / copy-paste)
-        then_split = bool(
-            not copy_paste
-            and re.search(r"\b(?:and\s+then|then)\b", raw, flags=re.I)
-            and not re.search(r"[\"'].*\bthen\b.*[\"']", raw, flags=re.I)
-        )
-        and_split = bool(
-            not copy_paste
-            and not then_split
-            and re.search(r"\band\b", raw, flags=re.I)
-            and not re.search(r"[\"'].*\band\b.*[\"']", raw, flags=re.I)
-        )
-        if then_split or and_split:
-            parts = re.split(
-                r"\s*(?:,\s*)?(?:and\s+then|then|, and|and)\s+",
-                raw,
-                flags=re.I,
-            ) if then_split else re.split(r"\band\b", raw, flags=re.I)
-            extra: List[str] = []
-            for part in parts:
-                extra.extend(
-                    re.split(
-                        r"\s*,\s*(?=(?:open|launch|search|google|click|tap|type|"
-                        r"wait|run|press|scroll|copy|move|fill|write)\b)",
-                        part,
-                        flags=re.I,
-                    )
-                )
-            parts = extra
+        parts = split_commands(raw)
+        if len(parts) > 1:
             steps: List[Dict[str, Any]] = []
             confidences: List[float] = []
             for part in parts:
-                part = part.strip(" ,.")
+                part = _normalize_bilingual(part.strip(" ,"))
                 if not part:
                     continue
                 parsed = self._parse_single(part)
@@ -241,6 +404,8 @@ class NLPEngine:
                     intent = "click_text"
                     entities = {"element": ""}
                     confidence = 0.72
+                elif intent == "unknown":
+                    entities["unrecognized"] = part
                 steps.append(
                     {
                         "intent": intent,
@@ -264,6 +429,12 @@ class NLPEngine:
             )
 
         single = self._parse_single(raw)
+        if single.intent == "fill_form":
+            multi = self._split_multi_form_steps(raw)
+            if len(multi) > 1:
+                single.entities = dict(multi[0]["entities"])
+                single.steps = multi
+                return single
         single.steps = [
             {
                 "intent": single.intent,
@@ -322,7 +493,112 @@ class NLPEngine:
             pos_tags=analysis.get("pos_tags") or [],
         )
 
+    def _extract_open_target(self, text: str) -> str:
+        m = re.search(r"\b(?:open|launch|start|show)\s+(.+)$", text, re.I)
+        target = (m.group(1) if m else "").strip(" \"'")
+        target = re.split(r"\band\b", target, maxsplit=1, flags=re.I)[0].strip(" \"'")
+        target = re.sub(r"^(?:the|my|a|an)\s+", "", target, flags=re.I).strip()
+        return target
+
+    def _match_website(self, target: str) -> Optional[str]:
+        t = " ".join((target or "").strip().lower().split())
+        if not t:
+            return None
+        trimmed = re.sub(r"\s+(?:website|web\s*site|site|page)$", "", t).strip()
+        for key in (t, trimmed):
+            if key in self.websites:
+                return self.websites[key]
+        if _DOMAIN_TARGET_RE.match(t) and not _FILE_EXT_RE.search(t):
+            exact = (target or "").strip()
+            return exact if t.startswith(("http://", "https://")) else f"https://{exact}"
+        return None
+
+    def _match_app(self, target: str) -> Optional[str]:
+        t = " ".join((target or "").strip().lower().split())
+        if not t:
+            return None
+        trimmed = re.sub(r"\s+(?:app|application|program|browser)$", "", t).strip()
+        for cand in (t, trimmed):
+            if cand in _APP_ALIASES:
+                return _APP_ALIASES[cand]
+            first = cand.split()[0] if cand else ""
+            if first in _APP_ALIASES:
+                return _APP_ALIASES[first]
+            if cand and find_installed_app(cand):
+                return cand
+        return None
+
+    def _extract_site_search(self, text: str) -> Optional[Tuple[str, str]]:
+        """Match 'search youtube for X' or 'search X on youtube' -> (url, query)."""
+        t = " ".join((text or "").split()).strip()
+        sites = "|".join(re.escape(s) for s in _SEARCH_SITE_URLS)
+        m1 = re.match(
+            rf"^\s*search\s+(?:on\s+)?(?P<site>{sites})\s+for\s+(?P<q>.+)$",
+            t,
+            re.I,
+        )
+        m2 = re.match(
+            rf"^\s*search(?:\s+for)?\s+(?P<q>.+?)\s+(?:on|in)\s+(?P<site>{sites})\s*$",
+            t,
+            re.I,
+        )
+        m = m1 or m2
+        if not m:
+            return None
+        site = m.group("site").strip().lower()
+        q = m.group("q").strip(" \"'")
+        tmpl = _SEARCH_SITE_URLS.get(site)
+        if not tmpl or not q:
+            return None
+        return tmpl.format(q=quote_plus(q)), q
+
+    def _split_multi_form_steps(self, text: str) -> List[Dict[str, Any]]:
+        """Parse 'fill form name Ali email ali@example.com' into sequential fill_form steps."""
+        m = re.match(
+            r"^\s*(?:fill|complete)\s+(?:(?:the|a)\s+)?form\s+(?:with\s+)?(?P<body>.+)$",
+            text,
+            re.I,
+        )
+        if not m:
+            return []
+        body = m.group("body").strip()
+        fields_pat = "|".join(_FORM_FIELD_NAMES)
+        matches = list(re.finditer(rf"\b({fields_pat})\b", body, re.I))
+        if len(matches) < 2:
+            return []
+        steps: List[Dict[str, Any]] = []
+        for idx, hit in enumerate(matches):
+            field = hit.group(1).lower()
+            start = hit.end()
+            end = matches[idx + 1].start() if idx + 1 < len(matches) else len(body)
+            val = body[start:end].strip(" ,;:\"'-")
+            val = re.sub(r"^(?:is|as|with|:|=)\s+", "", val, flags=re.I).strip()
+            if val:
+                steps.append(
+                    {
+                        "intent": "fill_form",
+                        "entities": {"field": field, "text": val},
+                        "confidence": 0.92,
+                    }
+                )
+        return steps
+
     def _classify_intent(self, lemmas: List[str], lower: str) -> Tuple[str, float]:
+        # The first word decides for commands that carry the user's own text
+        if re.match(r"^(?:type|enter|write)\s+.+\s+(?:in|into)\s+(?:the\s+)?\S+(?:\s\S+)?\s+(?:field|box)$", lower):
+            return "fill_form", 0.92
+        if re.match(r"^(?:type|write|say|dictate)\s+\S", lower):
+            return "type_text", 0.95
+        if re.match(r"^(?:search|google)\s+\S", lower):
+            return ("open_url", 0.93) if self._extract_site_search(lower) else ("search_web", 0.92)
+        if re.match(r"^(?:click|tap)\s+\S", lower):
+            if parse_result_index(lower):
+                return "click_text", 0.95
+            if re.match(r"^(?:click|tap)\s+(?:on\s+)?(?:the\s+)?button\b", lower):
+                return "click_button", 0.93
+            return "click_text", 0.9
+        if parse_key_combo(lower):
+            return "press_key", 0.92
         # Copy / move / paste file (before generic "and" / open handling)
         if re.search(
             r"\b(copy|move|paste)\b.+\b(to|into|in)\b",
@@ -354,11 +630,6 @@ class NLPEngine:
             if name and first not in blocked and first not in _APP_ALIASES:
                 return "run_workflow", 0.9
 
-        if re.search(
-            r"\bpress\s+(key\s+)?(enter|tab|escape|esc|space|backspace|ctrl\+|alt\+|cmd\+|win\+)",
-            lower,
-        ):
-            return "press_key", 0.9
         if "scroll" in lemmas or lower.startswith("scroll"):
             return "scroll", 0.9
         if re.search(r"\b(minimize|minimise)\b", lower) or re.search(
@@ -369,7 +640,7 @@ class NLPEngine:
             return "restore_window", 0.95
         if any(w in lemmas for w in ("wait", "pause", "sleep")):
             return "wait", 0.93
-        if re.search(r"\b(dai\s+)?stop(\s+now)?\b|^cancel( task)?$", lower):
+        if re.search(r"\b((dai|ai)\s+)?stop(\s+now)?\b|^cancel( task)?$", lower):
             return "emergency_stop", 0.99
         if re.search(r"^(done|finish(ed)?|end task|that'?s all)$", lower):
             return "end_task", 0.96
@@ -389,12 +660,21 @@ class NLPEngine:
             return "browser_refresh", 0.92
         if re.search(r"\b(new tab|open (a )?tab)\b", lower):
             return "new_tab", 0.93
-        if re.search(r"\b(close (this )?tab)\b", lower):
+        if re.search(r"\b(close\s+(?:this\s+|the\s+|current\s+)?tab)\b", lower):
             return "close_tab", 0.93
         if re.search(r"\b(switch|next|previous)\s+tab\b", lower):
             return "switch_tab", 0.9
-        if re.search(r"\bclose\s+(chrome|edge|firefox|notepad|this (app|window))\b", lower):
-            return "close_app", 0.9
+        if (
+            re.search(r"\b(?:close|quit|exit|shut\s+down)\s+(?:the\s+|this\s+|current\s+)?(?:window|screen|app)\b", lower)
+            or lower in ("close window", "close the window", "close this window", "exit window", "quit window")
+        ):
+            return "close_app", 0.95
+        if re.search(r"\b(?:close|quit|exit|shut\s+down)\s+(.+)$", lower):
+            m_cand = re.search(r"\b(?:close|quit|exit|shut\s+down)\s+(.+)$", lower)
+            cand = m_cand.group(1).strip() if m_cand else ""
+            first_c = cand.split()[0] if cand else ""
+            if cand in _APP_ALIASES or first_c in _APP_ALIASES or any(k in lower for k in ("chrome", "notepad", "edge", "firefox", "word", "excel", "calc", "calculator", "terminal", "cmd", "code", "vscode", "explorer")):
+                return "close_app", 0.93
         if re.search(r"\bplay\s+(music|a song|songs)\b", lower):
             return "open_url", 0.86
         if re.search(r"\b(go to|visit|navigate to)\s+\S+", lower):
@@ -405,29 +685,23 @@ class NLPEngine:
             lower,
         ):
             return "click_text", 0.95
-        # Open file / folder / document before generic open_app
-        if re.search(
-            r"\b(open|launch|show|start)\s+(?:(?:the|my|a|an)\s+)?"
-            r"(file|document|folder|directory|pdf|docx?|xlsx?|pptx?|txt|zip)\b",
-            lower,
-        ) or re.search(
-            r"\b(open|launch|show)\s+.+\.(pdf|docx?|xlsx?|pptx?|txt|png|jpg|jpeg|csv|zip|mp4|mp3)\b",
-            lower,
-        ) or re.search(r"\b(open|show)\s+folder\b", lower):
+        # Priority 3: Explicit file / image / document / folder / extension cues only
+        if re.search(r"\b(?:open|launch|show|start)\b", lower) and (
+            _EXPLICIT_FILE_WORD_RE.search(lower) or _FILE_EXT_RE.search(lower)
+        ):
             return "open_file", 0.94
         if any(w in lemmas for w in ("open", "launch", "start", "show")):
-            # If target looks like a known app → open_app; else may still be a file name
-            m = re.search(r"\b(?:open|launch|start|show)\s+(.+)$", lower)
-            target = (m.group(1) if m else "").strip()
-            target = re.split(r"\band\b", target, maxsplit=1)[0].strip()
-            key = target.lower()
-            first = key.split()[0] if key else ""
-            if key in _APP_ALIASES or first in _APP_ALIASES:
+            target = self._extract_open_target(lower)
+            # Priority 1: Known websites / web apps map (or explicit domain)
+            if self._match_website(target):
+                return "open_url", 0.95
+            # Priority 2: Installed desktop applications
+            if self._match_app(target):
                 return "open_app", 0.92
-            # Prefer file search for free-form names ("open phase2 doc")
-            if key and first not in ("chrome", "notepad", "calculator", "terminal", "cmd"):
-                return "open_file", 0.86
-            return "open_app", 0.9
+            # Priority 4: Unknown target — clarify instead of guessing a file
+            return "unknown", 0.25
+        if self._extract_site_search(lower):
+            return "open_url", 0.93
         if "search" in lemmas or re.search(r"^\s*google\s+\S+", lower):
             return "search_web", 0.9
         # SDS intents: click_button / fill_form (plus click_text alias)
@@ -456,48 +730,51 @@ class NLPEngine:
         if intent == "open_file":
             m = re.search(
                 r"\b(?:open|launch|show|start)\s+(?:(?:the|my|a|an)\s+)?"
-                r"(?:file|document|folder|directory)?\s*[\"']?(?P<q>.+?)[\"']?\s*$",
+                r"(?:file|image|photo|picture|pic|document|folder|directory)?\s*[\"']?(?P<q>.+?)[\"']?\s*$",
                 text,
                 re.I,
             )
             query = (m.group("q") if m else "").strip(" \"'")
             query = re.split(r"\band\b", query, maxsplit=1, flags=re.I)[0].strip()
-            # Strip leading type words if still present
+            # Strip leading/trailing type qualifiers ("open chatgpt image" -> "chatgpt")
             query = re.sub(
-                r"^(file|document|folder|directory)\s+", "", query, flags=re.I
+                r"^(?:file|image|photo|picture|pic|document|folder|directory)\s+",
+                "",
+                query,
+                flags=re.I,
             ).strip()
+            stripped_tail = re.sub(
+                r"\s+(?:file|image|photo|picture|pic|document|folder|directory)$",
+                "",
+                query,
+                flags=re.I,
+            ).strip()
+            if stripped_tail:
+                query = stripped_tail
             entities["query"] = query
             entities["kind"] = "folder" if re.search(r"\bfolder|directory\b", text, re.I) else "file"
+            if re.search(r"\b(?:image|photo|picture|pic)\b", text, re.I):
+                entities["file_hint"] = "image"
             # Direct path / extension hint
             path_m = re.search(
-                r"([A-Za-z]:\\[^\"]+|/[^\"]+|\S+\.(?:pdf|docx?|xlsx?|pptx?|txt|png|jpg|jpeg|csv|zip))",
+                r"([A-Za-z]:\\[^\"]+|/[^\"]+|\S+\.(?:pdf|docx?|xlsx?|pptx?|txt|png|jpg|jpeg|gif|webp|bmp|svg|csv|zip))",
                 text,
                 re.I,
             )
             if path_m:
                 entities["path"] = path_m.group(1)
         elif intent == "open_app":
-            m = re.search(r"\b(?:open|launch|start|show)\s+(.+)$", text, re.I)
-            app = (m.group(1) if m else "").strip()
-            # Strip trailing follow-ups already split; keep first app token phrase
-            app = re.split(r"\band\b", app, maxsplit=1, flags=re.I)[0].strip()
+            app = self._extract_open_target(text)
             for chunk in analysis.get("noun_chunks") or []:
                 cleaned = re.sub(
                     r"^(open|launch|start|show)\s+", "", chunk.strip(), flags=re.I
                 ).strip()
                 key = cleaned.lower()
-                if key in _APP_ALIASES or key.split()[0] in _APP_ALIASES:
+                if key in _APP_ALIASES or (key and key.split()[0] in _APP_ALIASES):
                     app = cleaned
                     break
-            app_key = app.lower().strip()
-            if app_key in _APP_ALIASES:
-                entities["app"] = _APP_ALIASES[app_key]
-            elif app_key:
-                first = app_key.split()[0]
-                entities["app"] = _APP_ALIASES.get(first, first)
-            else:
-                entities["app"] = ""
-            # Keep raw for fallback file search
+            matched_app = self._match_app(app)
+            entities["app"] = matched_app or ""
             entities["query"] = app
         elif intent in ("click_text", "click_button"):
             m = re.search(
@@ -516,6 +793,15 @@ class NLPEngine:
                 entities["element"] = element
             if intent == "click_button":
                 entities["element_type"] = "button"
+        elif intent == "fill_form" and re.match(r"^\s*(?:type|enter|write)\b", text, re.I):
+            m = re.match(
+                r"^\s*(?:type|enter|write)\s+(?P<text>.+)\s+(?:in|into)\s+(?:the\s+)?"
+                r"(?P<field>\S+(?:\s\S+)?)\s+(?:field|box)$",
+                text,
+                re.I,
+            )
+            entities["field"] = m.group("field").strip(" \"'") if m else ""
+            entities["text"] = m.group("text").strip(" \"'") if m else ""
         elif intent == "fill_form":
             m = re.search(
                 r"\bfill\s+(?:(?:in|into|the)\s+)?(?P<field>.+?)\s+with\s+[\"']?(?P<text>.+?)[\"']?\s*$",
@@ -547,33 +833,72 @@ class NLPEngine:
                 entities["text"] = ""
         elif intent == "search_web":
             m = re.search(r"\b(?:search(?:\s+for)?|google)\s+(.+)$", text, re.I)
-            entities["query"] = (m.group(1) if m else "").strip(" \"'")
+            q = (m.group(1) if m else "").strip(" \"'")
+            q = re.sub(r"\s+(?:on|in)\s+google\s*$", "", q, flags=re.I).strip(" \"'")
+            entities["query"] = q
         elif intent == "open_url":
-            m = re.search(
-                r"\b(?:go to|visit|navigate to|open|search)\s+(?:https?://)?(?P<url>\S+)",
-                text,
-                re.I,
-            )
-            url = (m.group("url") if m else "").strip(" \"'")
-            if re.search(r"\bplay\s+(music|a song|songs)\b", text, re.I):
-                url = "https://music.youtube.com"
-            entities["url"] = url
-            entities["query"] = url
+            site_search = self._extract_site_search(text)
+            target = self._extract_open_target(text)
+            mapped_url = self._match_website(target)
+            if site_search:
+                entities["url"] = site_search[0]
+                entities["query"] = site_search[1]
+            elif re.search(r"\bplay\s+(music|a song|songs)\b", text, re.I):
+                entities["url"] = "https://music.youtube.com"
+                entities["query"] = "music"
+            elif mapped_url:
+                entities["url"] = mapped_url
+                entities["query"] = target
+            else:
+                nav_m = re.search(r"\b(?:go to|visit|navigate to)\s+(.+)$", text, re.I)
+                nav_target = (nav_m.group(1) if nav_m else "").strip(" \"'")
+                nav_mapped = self._match_website(nav_target) if nav_target else None
+                if nav_mapped:
+                    entities["url"] = nav_mapped
+                    entities["query"] = nav_target
+                else:
+                    m = re.search(
+                        r"\b(?:go to|visit|navigate to|open|search)\s+(?P<url>\S+)",
+                        text,
+                        re.I,
+                    )
+                    url = (m.group("url") if m else "").strip(" \"'")
+                    entities["url"] = url
+                    entities["query"] = url
+        elif intent == "unknown":
+            if re.match(r"^\s*(?:open|launch|start|show)\s+\S+", text, re.I):
+                target = self._extract_open_target(text)
+                if target:
+                    entities["unresolved_open"] = target
         elif intent == "switch_tab":
             entities["which"] = "previous" if re.search(r"\bprev|previous\b", text, re.I) else "next"
         elif intent == "start_task":
             entities["goal"] = text
         elif intent == "close_app":
-            m = re.search(r"\bclose\s+(.+)$", text, re.I)
-            entities["app"] = (m.group(1) if m else "").strip()
+            m = re.search(r"\b(?:close|quit|exit|shut\s+down)\s+(.+)$", text, re.I)
+            raw_target = (m.group(1) if m else "").strip(" \"'.,!?")
+            low = raw_target.lower()
+            if low in ("the window", "this window", "window", "current window", "the app", "this app", "the screen", "this screen"):
+                entities["app"] = "__focused__"
+                entities["target"] = "window"
+            elif low in _APP_ALIASES:
+                entities["app"] = _APP_ALIASES[low]
+            else:
+                first = low.split()[0] if low else ""
+                entities["app"] = _APP_ALIASES.get(first, low)
+        elif intent == "minimize_window":
+            m = re.search(r"\b(?:minimize|minimise|hide)\s+(.+)$", text, re.I)
+            if m:
+                raw_target = m.group(1).strip(" \"'.,!?").lower()
+                if raw_target in ("the window", "this window", "window", "the screen", "screen", "the app", "app"):
+                    entities["app"] = "__focused__"
+                elif raw_target in _APP_ALIASES:
+                    entities["app"] = _APP_ALIASES[raw_target]
+                else:
+                    first = raw_target.split()[0] if raw_target else ""
+                    entities["app"] = _APP_ALIASES.get(first, raw_target)
         elif intent == "press_key":
-            m = re.search(
-                r"\b(?:press|hit)\s+(?:key\s+)?(?P<key>enter|tab|escape|esc|space|backspace|ctrl\+[a-z]|alt\+[a-z]|cmd\+[a-z]|win\+[a-z])\b",
-                text,
-                re.I,
-            )
-            key = (m.group("key") if m else "enter").lower().replace("esc", "escape")
-            entities["key"] = key
+            entities["key"] = parse_key_combo(text) or "enter"
         elif intent == "scroll":
             m = re.search(
                 r"\bscroll\s+(?:a\s+little\s+)?(?P<direction>up|down|left|right)"
@@ -589,8 +914,7 @@ class NLPEngine:
             else:
                 entities["amount"] = 3
         elif intent == "wait":
-            m = re.search(r"(?P<seconds>\d+(?:\.\d+)?)", text)
-            entities["seconds"] = float(m.group("seconds")) if m else 1.0
+            entities["seconds"] = parse_wait_seconds(text)
         elif intent == "run_workflow":
             m = re.search(
                 r"\b(?:run|replay|execute)\s+(?:workflow|macro)\s+(.+)$",
@@ -609,6 +933,26 @@ class NLPEngine:
         if analysis.get("spacy_ents"):
             entities["ner"] = analysis["spacy_ents"]
         return entities
+
+    def correct_spelling(self, text: str) -> str:
+        """Enhanced mode: repair misspelled command words, app and site names (offline)."""
+        words = " ".join((text or "").split()).split()
+        if not words:
+            return ""
+        verbs = ["open", "launch", "close", "search", "click", "type", "press", "scroll",
+                 "wait", "run", "copy", "move", "minimize", "restore", "refresh"]
+        names = [n for n in list(_APP_ALIASES) + list(self.websites) if " " not in n and len(n) > 3]
+        hit = difflib.get_close_matches(words[0].lower(), verbs, n=1, cutoff=0.7)
+        if not hit:
+            return ""
+        fixed = [hit[0]]
+        for word in words[1:]:
+            near = [] if hit[0] in ("type", "search", "click", "run", "copy", "move") else (
+                difflib.get_close_matches(word.lower(), names, n=1, cutoff=0.75)
+            )
+            fixed.append(near[0] if near else word)
+        out = " ".join(fixed)
+        return out if out.lower() != " ".join(words).lower() else ""
 
     def _parse_copy_move(self, text: str) -> Tuple[str, str]:
         """Extract source and destination from copy/move/paste phrases."""

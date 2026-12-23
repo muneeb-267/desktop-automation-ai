@@ -21,7 +21,6 @@ TEMPLATES = [
     "Click Login",
     "Click Submit",
     "Click OK",
-    "Double click",
     "Type hello",
     "Search Google",
     "Search YouTube",
@@ -32,7 +31,6 @@ TEMPLATES = [
     "Close this window",
     "Scroll down",
     "Scroll up",
-    "Take a screenshot",
     "Go to Agent",
     "Go to Voice",
 ]
@@ -148,6 +146,16 @@ def clarify_heard(text: str, alternatives: Sequence[str] | None = None) -> Clari
             suggestions.append(alt)
 
     suggestions.extend(_grammar_completions(heard))
+    unresolved = str((parsed.entities or {}).get("unresolved_open") or "").strip()
+    if unresolved:
+        suggestions.extend(
+            [
+                f"Search Google for {unresolved}",
+                f"Open {unresolved} file",
+                f"Open {unresolved} image",
+                f"Open {unresolved} folder",
+            ]
+        )
 
     if parsed.intent not in ("unknown", "help") and parsed.confidence >= 0.75 and not incomplete:
         return ClarifyResult(needed=False, heard=heard, suggestions=[])
