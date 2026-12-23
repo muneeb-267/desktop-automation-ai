@@ -184,3 +184,90 @@ def test_search_and_bare_click_is_first_result():
     click = [s for s in spoken.steps if s.get("intent") == "click_text"][-1]
     assert click["entities"].get("first_result") is True
 
+
+def test_close_and_minimize_phrases_issue4():
+    engine = NLPEngine()
+
+    # close chrome
+    p1 = engine.parse("close chrome")
+    assert p1.intent == "close_app"
+    assert p1.entities.get("app") == "chrome"
+
+    # close the window
+    p2 = engine.parse("close the window")
+    assert p2.intent == "close_app"
+    assert p2.entities.get("app") in ("__focused__", "the window")
+
+    # close this window
+    p3 = engine.parse("close this window")
+    assert p3.intent == "close_app"
+    assert p3.entities.get("app") in ("__focused__", "this window")
+
+    # quit notepad
+    p4 = engine.parse("quit notepad")
+    assert p4.intent == "close_app"
+    assert p4.entities.get("app") == "notepad"
+
+    # exit chrome
+    p5 = engine.parse("exit chrome")
+    assert p5.intent == "close_app"
+    assert p5.entities.get("app") == "chrome"
+
+    # shut down notepad
+    p6 = engine.parse("shut down notepad")
+    assert p6.intent == "close_app"
+    assert p6.entities.get("app") == "notepad"
+
+    # close tab
+    p7 = engine.parse("close tab")
+    assert p7.intent == "close_tab"
+
+    # close this tab
+    p8 = engine.parse("close this tab")
+    assert p8.intent == "close_tab"
+
+    # minimize window
+    p9 = engine.parse("minimize window")
+    assert p9.intent == "minimize_window"
+
+
+def test_open_priority_websites_apps_files_and_clarify():
+    engine = NLPEngine()
+
+    # Priority 1: Known websites map
+    chatgpt = engine.parse("open chatgpt")
+    assert chatgpt.intent == "open_url"
+    assert chatgpt.entities.get("url") == "https://chatgpt.com"
+
+    gmail = engine.parse("open gmail")
+    assert gmail.intent == "open_url"
+    assert gmail.entities.get("url") == "https://mail.google.com"
+
+    github = engine.parse("open github")
+    assert github.intent == "open_url"
+    assert github.entities.get("url") == "https://github.com"
+
+    wa = engine.parse("open whatsapp web")
+    assert wa.intent == "open_url"
+    assert wa.entities.get("url") == "https://web.whatsapp.com"
+
+    # Priority 2: Installed / known apps
+    notepad = engine.parse("open notepad")
+    assert notepad.intent == "open_app"
+    assert notepad.entities.get("app") == "notepad"
+
+    # Priority 3: Explicit file/image/extension cues only
+    img = engine.parse("open chatgpt image")
+    assert img.intent == "open_file"
+    assert img.entities.get("query") == "chatgpt"
+
+    pdf = engine.parse("open report.pdf")
+    assert pdf.intent == "open_file"
+    assert "report.pdf" in pdf.entities.get("query", "").lower()
+
+    # Priority 4: Unknown plain "open <name>" asks to clarify instead of guessing a file
+    unknown = engine.parse("open zzzunknownwidget")
+    assert unknown.intent == "unknown"
+    assert unknown.entities.get("unresolved_open") == "zzzunknownwidget"
+
+

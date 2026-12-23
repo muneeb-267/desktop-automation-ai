@@ -60,3 +60,23 @@ def test_planner_second_result_is_not_rewritten_to_first():
     assert clicks[-1].entities.get("result_index") == 2
     assert not clicks[-1].entities.get("first_result")
     assert not any(s.entities.get("first_result") for s in clicks)
+
+
+def test_planner_close_and_minimize():
+    nlp = NLPEngine()
+    planner = CommandPlanner()
+
+    for cmd, expected_intent, expected_app in [
+        ("close chrome", "close_app", "chrome"),
+        ("close the window", "close_app", "__focused__"),
+        ("quit notepad", "close_app", "notepad"),
+        ("close tab", "close_tab", None),
+        ("minimize window", "minimize_window", None),
+    ]:
+        parsed = nlp.parse(cmd)
+        plan = planner.plan(parsed, cmd)
+        assert any(s.intent == expected_intent for s in plan.steps)
+        if expected_app:
+            step = next(s for s in plan.steps if s.intent == expected_intent)
+            assert step.entities.get("app") == expected_app
+

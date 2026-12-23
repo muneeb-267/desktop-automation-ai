@@ -57,8 +57,9 @@ def test_text_command_dry_run(tmp_path: Path):
     voiced = pipeline.run_text_command(
         "asdf qwer zxcv", user_id=user_id, source="voice"
     )
-    assert voiced["parsed"]["intent"] == "type_text"
-    assert voiced["ok"] is True
+    # Unknown speech must ask, never be typed into the open window
+    assert voiced["parsed"]["intent"] == "unknown"
+    assert voiced["ok"] is False
     assert voiced.get("plan")
 
     planned = pipeline.preview_plan("Open notepad and type hello")
@@ -112,5 +113,130 @@ def test_empty_click_asks_for_button_name(tmp_path: Path):
         message = str(exc).lower()
         assert "no target" in message
         assert "tesseract" not in message
+    db.close()
+    reset_database_singleton()
+
+
+def test_pipeline_close_app_dispatch_and_dry_run(tmp_path: Path):
+    reset_database_singleton()
+    cfg = load_config()
+    db = Database(tmp_path / "close_test.db")
+    db.initialize_schema()
+    pipeline = AutomationPipeline(cfg, db)
+    pipeline.automation.set_dry_run(True)
+
+    # 1. Dry run: close notepad
+    res = pipeline.run_text_command("close notepad")
+    assert res["ok"] is True
+    assert res["dry_run"] is True
+    close_actions = [a for a in res["actions"] if a.get("intent") == "close_app"]
+    assert close_actions
+    assert close_actions[0]["entities"].get("app") == "notepad"
+    assert close_actions[0]["automation"]["dry_run"] is True
+
+    # 2. Live dispatch verification with mocked automation
+    pipeline.automation.set_dry_run(False)
+    dispatched_apps = []
+
+    def mock_close_app(app):
+        dispatched_apps.append(app)
+        return {"action": "close_app", "app": app, "success": True, "status": "closed"}
+
+    pipeline.automation.close_app = mock_close_app
+    res_live = pipeline.run_text_command("quit notepad")
+    assert res_live["ok"] is True
+    assert "notepad" in dispatched_apps
+
+    db.close()
+    reset_database_singleton()
+
+
+def test_pipeline_self_close_guard(tmp_path: Path):
+    reset_database_singleton()
+    cfg = load_config()
+    db = Database(tmp_path / "guard_test.db")
+    db.initialize_schema()
+    pipeline = AutomationPipeline(cfg, db)
+    pipeline.automation.set_dry_run(False)
+
+    # Mock active window title as Automate AI
+    pipeline.automation.get_active_window_title = lambda: "Automate AI - Voice Desktop Assistant"
+    res = pipeline.run_text_command("close this window")
+
+    # Assert self-close guard blocked it and requested confirmation
+    close_actions = [a for a in res["actions"] if a.get("intent") == "close_app"]
+    assert close_actions
+    assert close_actions[0].get("needs_confirm") is True
+    assert "Automate AI" in close_actions[0].get("confirm_prompt", "")
+
+    db.close()
+    reset_database_singleton()
+
+
+def test_pipeline_close_tab_and_minimize(tmp_path: Path):
+    reset_database_singleton()
+    cfg = load_config()
+    db = Database(tmp_path / "tab_min_test.db")
+    db.initialize_schema()
+    pipeline = AutomationPipeline(cfg, db)
+    pipeline.automation.set_dry_run(True)
+
+    res_tab = pipeline.run_text_command("close tab")
+    assert res_tab["ok"] is True
+    assert any(a.get("intent") == "close_tab" for a in res_tab["actions"])
+
+    res_min = pipeline.run_text_command("minimize window")
+    assert res_min["ok"] is True
+    assert any(a.get("intent") == "minimize_window" for a in res_min["actions"])
+
+    db.close()
+    reset_database_singleton()
+
+
+def test_open_chatgpt_opens_url_and_never_guesses_image(tmp_path: Path, monkeypatch):
+    reset_database_singleton()
+    cfg = load_config()
+    db = Database(tmp_path / "open_priority.db")
+    db.initialize_schema()
+    pipeline = AutomationPipeline(cfg, db)
+    pipeline.automation.set_dry_run(True)
+
+    # Even if a chatgpt.png exists in user's Pictures folder, "open chatgpt" must open URL
+    pics = tmp_path / "Pictures"
+    pics.mkdir()
+    img_file = pics / "chatgpt.png"
+    img_file.write_bytes(b"fake-png")
+    monkeypatch.setattr(Path, "home", staticmethod(lambda: tmp_path))
+
+    res_url = pipeline.run_text_command("open chatgpt")
+    assert res_url["ok"] is True
+    assert res_url["parsed"]["intent"] == "open_url"
+    assert any(
+        a.get("automation", {}).get("url") == "https://chatgpt.com"
+        for a in res_url["actions"]
+    )
+
+    # Explicit "open chatgpt image" resolves to open_file and finds Pictures/chatgpt.png
+    res_img = pipeline.run_text_command("open chatgpt image")
+    assert res_img["ok"] is True
+    assert res_img["parsed"]["intent"] == "open_file"
+    assert any(
+        "chatgpt.png" in str(a.get("automation", {}).get("matched", ""))
+        for a in res_img["actions"]
+    )
+
+    # "open notepad" resolves to open_app
+    res_app = pipeline.run_text_command("open notepad")
+    assert res_app["ok"] is True
+    assert res_app["parsed"]["intent"] == "open_app"
+
+    # Unmatched plain "open <name>" clarifies instead of fuzzy file search (even in voice mode)
+    (tmp_path / "Desktop").mkdir(exist_ok=True)
+    (tmp_path / "Desktop" / "zzzsecret.txt").write_text("hi", encoding="utf-8")
+    res_unknown = pipeline.run_text_command("open zzzsecret", source="voice")
+    assert res_unknown["ok"] is False
+    assert res_unknown.get("needs_clarification") is True
+    assert res_unknown.get("suggestions")
+
     db.close()
     reset_database_singleton()
