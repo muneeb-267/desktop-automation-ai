@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from typing import Any, Dict
+import re
+from typing import Any, Dict, List
 from urllib.parse import quote_plus
 
 from src.config import load_websites_map
@@ -23,10 +24,20 @@ def ensure_url(raw: str) -> str:
     return f"https://www.google.com/search?q={quote_plus(t)}"
 
 
+def split_sites(raw: str) -> List[str]:
+    """'facebook, linkedin' -> two sites. A single long URL may hold commas, so it stays whole."""
+    t = (raw or "").strip()
+    return [p for p in re.split(r"\s*,\s+" if "://" in t else r"\s*,\s*", t) if p.strip(" ,")]
+
+
 def apply_browser(automation, action_type: str, params: Dict[str, Any]) -> Dict[str, Any]:
     kind = (action_type or "").upper()
     if kind == "OPEN_URL":
-        url = ensure_url(str(params.get("url") or params.get("query") or params.get("host") or ""))
+        raw = str(params.get("url") or params.get("query") or params.get("host") or "")
+        sites = split_sites(raw)
+        if len(sites) > 1:
+            return automation.open_tabs([ensure_url(s) for s in sites])
+        url = ensure_url(raw)
         if not url:
             raise RuntimeError("No URL to open.")
         return automation.open_url(url)
