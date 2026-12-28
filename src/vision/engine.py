@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -319,6 +320,37 @@ class VisionEngine:
             if best is None or rank < best[0]:
                 best = (rank, (bx, by, bw, bh))
         return best[1] if best else None
+
+    def find_row_icons(self, x: int, y: int, w: int, h: int, frame=None) -> List[Tuple[int, int, int, int]]:
+        """Icons on the same row, to the right of a text (for example a download icon)."""
+        import cv2
+
+        img = frame if frame is not None else self._last_frame_rgb
+        if img is None:
+            return []
+        half = max(20, int(h * 0.9))
+        mid = y + h // 2
+        top, left = max(0, mid - half), min(img.shape[1], x + w + 12)
+        strip = img[top:mid + half, left:]
+        if strip.size == 0 or strip.shape[1] < 12:
+            return []
+        gray = cv2.cvtColor(strip, cv2.COLOR_RGB2GRAY)
+        diff = cv2.absdiff(gray, np.full_like(gray, int(np.median(gray))))
+        mask = cv2.threshold(diff, 40, 255, cv2.THRESH_BINARY)[1]
+        words = [i for i in self._tesseract_pass(gray, 11, min_conf=60.0)
+                 if len(re.sub(r"\W", "", str(i["label"]))) > 1]
+        for word in words:  # text on the row (a date, a size) is not an icon
+            if "download" in str(word["label"]).lower():
+                return [(left + word["x"], top + word["y"], word["w"], word["h"])]
+            mask[word["y"]:word["y"] + word["h"], max(0, word["x"] - 2):word["x"] + word["w"] + 2] = 0
+        mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, np.ones((7, 7), np.uint8))
+        icons = []
+        count, _labels, stats, _c = cv2.connectedComponentsWithStats(mask)
+        for bx, by, bw, bh, _area in stats[1:count]:
+            touches_both = by <= 0 and by + bh >= strip.shape[0]  # a scroll bar or border
+            if 10 <= bw <= 70 and 10 <= bh <= 60 and not touches_both:
+                icons.append((left + int(bx), top + int(by), int(bw), int(bh)))
+        return sorted(icons)
 
     def _ocr_bright_panels(self, img) -> List[Dict[str, Any]]:
         """OCR white pill buttons (Horizon login) that get lost on a photo background."""
