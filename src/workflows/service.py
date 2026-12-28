@@ -220,6 +220,16 @@ class WorkflowService:
                         "params": {"url": item.get("url", "")},
                     }
                 )
+            elif action == "download_file":
+                mapped.append(
+                    {
+                        "intent": "download_file",
+                        "target_app": "",
+                        "target_element": item.get("file", ""),
+                        "input_value": "",
+                        "params": {"file": item.get("file", "")},
+                    }
+                )
             elif action == "address_bar_search":
                 mapped.append(
                     {
@@ -331,11 +341,13 @@ class WorkflowService:
                 entities["app"] = "chrome"
         elif intent == "open_url":
             entities["url"] = (
-                entities.get("url")
-                or task.get("input_value")
+                task.get("input_value")
+                or entities.get("url")
                 or task.get("target_element")
                 or ""
             )
+        elif intent == "download_file":
+            entities["file"] = task.get("target_element") or task.get("input_value") or entities.get("file", "")
         elif intent == "open_file":
             entities.setdefault("query", task.get("input_value") or "")
             if task.get("input_value") and not entities.get("path"):
