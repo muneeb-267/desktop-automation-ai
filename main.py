@@ -15,6 +15,11 @@ if (_QT_PLUGINS / "platforms").is_dir():
     os.environ["QT_PLUGIN_PATH"] = str(_QT_PLUGINS)
     os.environ["QT_QPA_PLATFORM_PLUGIN_PATH"] = str(_QT_PLUGINS / "platforms")
 
+# The Tesseract (OCR) installer does not add itself to PATH, so look in its usual folders.
+for _base in (os.environ.get("ProgramFiles"), os.path.join(os.environ.get("LOCALAPPDATA", ""), "Programs")):
+    if _base and os.path.isfile(os.path.join(_base, "Tesseract-OCR", "tesseract.exe")):
+        os.environ["PATH"] += os.pathsep + os.path.join(_base, "Tesseract-OCR")
+
 from PyQt5.QtCore import Qt, QTimer
 from PyQt5.QtWidgets import QApplication
 
