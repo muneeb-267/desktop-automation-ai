@@ -53,6 +53,8 @@ def _title_for(intent: str, entities: Dict[str, Any]) -> str:
             ordinal = {1: "first", 2: "second", 3: "third", 4: "fourth", 5: "fifth"}.get(idx, str(idx))
             return f"Click the {ordinal} search result"
         return f'Click “{element or "target"}” on screen'
+    if intent == "download_file":
+        return f"Download “{entities.get('file') or 'file'}”"
     if intent == "type_text":
         shown = text if len(text) < 40 else text[:37] + "…"
         return f'Type “{shown}”' if shown else "Type text"

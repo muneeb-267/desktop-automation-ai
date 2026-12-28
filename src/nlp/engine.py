@@ -107,14 +107,21 @@ _FORM_FIELD_NAMES = (
 
 # Words that can start a new command after "and" / "then" / ","
 _COMMAND_START_RE = re.compile(
-    r"^(?:open|launch|start|close|quit|exit|search|google|click|tap|type|write|fill|"
+    r"^(?:open|launch|start|close|quit|exit|search|google|click|tap|type|write|fill|download|"
     r"press|hit|scroll|wait|run|copy|move|go to|go back|go forward|visit|minimi[sz]e|"
     r"maximi[sz]e|restore|refresh|reload|new tab|switch tab|select all|save this|paste here)\b",
     re.I,
 )
 # Commands that carry free text, where "and" / "," usually belong to that text
 _FREE_TEXT_RE = re.compile(
-    r"^(?:type|write|say|dictate|enter|search|google|click|tap|fill|copy|move|paste|run)\b", re.I
+    r"^(?:type|write|say|dictate|enter|search|google|click|tap|fill|copy|move|paste|run|download)\b", re.I
+)
+# "download PDC project.pdf" / "click the download icon of PDC project.pdf"
+_DOWNLOAD_RE = re.compile(
+    r"^(?:(?:click|tap)\s+(?:on\s+)?(?:the\s+)?download\s+(?:button\s+|icon\s+)?"
+    r"(?:of|for|next\s+to|in\s+front\s+of)|download)\s+"
+    r"(?:(?:the|this|my)\s+)?(?:file\s+)?(?:(?:called|named)\s+)?[\"']?(?P<file>.+?)[\"']?\s*$",
+    re.I,
 )
 _JOINER_RE = re.compile(r"\s*,?\s+(?:and\s+then|then|and)\s+|\s*,\s*", re.I)
 
@@ -330,6 +337,7 @@ class NLPEngine:
                     nltk.data.find(f"tokenizers/{pkg}")
                 except LookupError:
                     nltk.download(pkg, quiet=True)
+                    nltk.data.find(f"tokenizers/{pkg}")  # offline: carry on without NLTK
             _NLTK_READY = True
         except Exception:
             _NLTK_READY = False
@@ -387,7 +395,21 @@ class NLPEngine:
         if not raw:
             return ParsedCommand(raw_text=text, intent="unknown", confidence=0.0)
 
+        sites = self._many_websites(raw)
+        if sites:
+            step = {"intent": "open_url", "entities": {"url": ", ".join(sites)}, "confidence": 0.95}
+            return ParsedCommand(raw_text=raw, intent="open_url", entities=step["entities"],
+                                 confidence=0.95, steps=[step])
+
         parts = split_commands(raw)
+        for i in range(1, len(parts)):
+            # "open notepad and calculator" means open both
+            if (
+                re.match(r"^(?:open|launch|start)\b", parts[i - 1], re.I)
+                and not _COMMAND_START_RE.match(parts[i])
+                and (self._match_website(parts[i]) or self._match_app(parts[i]))
+            ):
+                parts[i] = f"open {parts[i]}"
         if len(parts) > 1:
             steps: List[Dict[str, Any]] = []
             confidences: List[float] = []
@@ -500,6 +522,29 @@ class NLPEngine:
         target = re.sub(r"^(?:the|my|a|an)\s+", "", target, flags=re.I).strip()
         return target
 
+    def _many_websites(self, text: str) -> List[str]:
+        """'open facebook, linkedin and youtube' -> the site names, when every word is a known site."""
+        m = re.match(r"^(?:open|launch|start|go to|visit)\s+(.+)$", text, re.I)
+        if not m:
+            return []
+        body = re.sub(
+            r"\s+(?:in|on|as)\s+(?:(?:a|the|one|new|same|single|different|separate|multiple)\s+)*"
+            r"(?:(?:google\s+)?chrome\s*)?(?:tabs?|windows?)?$", "", m.group(1).lower(),
+        )
+        words = [w for w in re.split(r"[\s,]+", body) if w not in ("and", "then", "open", "also", "")]
+        sites: List[str] = []
+        i = 0
+        while i < len(words):
+            for size in (3, 2, 1):
+                name = " ".join(words[i:i + size])
+                if self._match_website(name):
+                    sites.append(name)
+                    i += size
+                    break
+            else:
+                return []
+        return sites if len(sites) > 1 else []
+
     def _match_website(self, target: str) -> Optional[str]:
         t = " ".join((target or "").strip().lower().split())
         if not t:
@@ -591,6 +636,8 @@ class NLPEngine:
             return "type_text", 0.95
         if re.match(r"^(?:search|google)\s+\S", lower):
             return ("open_url", 0.93) if self._extract_site_search(lower) else ("search_web", 0.92)
+        if _DOWNLOAD_RE.match(lower):
+            return "download_file", 0.93
         if re.match(r"^(?:click|tap)\s+\S", lower):
             if parse_result_index(lower):
                 return "click_text", 0.95
@@ -692,6 +739,8 @@ class NLPEngine:
             return "open_file", 0.94
         if any(w in lemmas for w in ("open", "launch", "start", "show")):
             target = self._extract_open_target(lower)
+            if target in ("downloads", "documents", "desktop", "pictures"):
+                return "open_file", 0.93
             # Priority 1: Known websites / web apps map (or explicit domain)
             if self._match_website(target):
                 return "open_url", 0.95
@@ -727,7 +776,9 @@ class NLPEngine:
         self, intent: str, text: str, analysis: Dict[str, Any]
     ) -> Dict[str, Any]:
         entities: Dict[str, Any] = {}
-        if intent == "open_file":
+        if intent == "download_file":
+            entities["file"] = _DOWNLOAD_RE.match(text.strip()).group("file").strip()
+        elif intent == "open_file":
             m = re.search(
                 r"\b(?:open|launch|show|start)\s+(?:(?:the|my|a|an)\s+)?"
                 r"(?:file|image|photo|picture|pic|document|folder|directory)?\s*[\"']?(?P<q>.+?)[\"']?\s*$",
@@ -752,7 +803,9 @@ class NLPEngine:
             if stripped_tail:
                 query = stripped_tail
             entities["query"] = query
-            entities["kind"] = "folder" if re.search(r"\bfolder|directory\b", text, re.I) else "file"
+            entities["kind"] = "folder" if re.search(
+                r"\bfolder|directory\b|^\s*open\s+(?:my\s+)?(?:downloads|documents|desktop|pictures)\s*$", text, re.I
+            ) else "file"
             if re.search(r"\b(?:image|photo|picture|pic)\b", text, re.I):
                 entities["file_hint"] = "image"
             # Direct path / extension hint
@@ -940,14 +993,14 @@ class NLPEngine:
         if not words:
             return ""
         verbs = ["open", "launch", "close", "search", "click", "type", "press", "scroll",
-                 "wait", "run", "copy", "move", "minimize", "restore", "refresh"]
+                 "wait", "run", "copy", "move", "download", "minimize", "restore", "refresh"]
         names = [n for n in list(_APP_ALIASES) + list(self.websites) if " " not in n and len(n) > 3]
         hit = difflib.get_close_matches(words[0].lower(), verbs, n=1, cutoff=0.7)
         if not hit:
             return ""
         fixed = [hit[0]]
         for word in words[1:]:
-            near = [] if hit[0] in ("type", "search", "click", "run", "copy", "move") else (
+            near = [] if hit[0] in ("type", "search", "click", "run", "copy", "move", "download") else (
                 difflib.get_close_matches(word.lower(), names, n=1, cutoff=0.75)
             )
             fixed.append(near[0] if near else word)
