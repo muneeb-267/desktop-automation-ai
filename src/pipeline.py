@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 import time
+from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
 from src.automation.engine import AutomationEngine
@@ -27,6 +28,26 @@ from src.vision.search_result import (
     parse_result_index,
 )
 from src.workflows.service import WorkflowService
+
+
+_FILE_NAME_RE = re.compile(r"\.\s?(?:pdf|docx?|pptx?|xlsx?|csv|zip|rar|txt|png|jpe?g|py|ipynb)\b", re.I)
+
+
+def _bare_file_name(text: str, words: set) -> str:
+    """'13 PDC project.pdf' -> 'pdc project pdf' (row numbers and stray letters removed)."""
+    parts = re.findall(r"[a-z0-9]+", text.lower())
+    while parts and parts[0] not in words and (parts[0].isdigit() or len(parts[0]) <= 3):
+        parts.pop(0)
+    return " ".join(parts)
+
+
+def _downloads_now() -> set:
+    """Files in the Downloads folder (name and time, so a repeated download counts too)."""
+    folder = Path.home() / "Downloads"
+    try:
+        return {(f.name, f.stat().st_mtime) for f in folder.iterdir() if f.is_file()}
+    except OSError:
+        return set()
 
 
 class AutomationPipeline:
@@ -131,6 +152,7 @@ class AutomationPipeline:
             "press_key",
             "scroll",
             "wait",
+            "download_file",
         }
         required = any(i in needs_mouse for i in (intents or []))
         if not required:
@@ -914,6 +936,74 @@ class AutomationPipeline:
             ok = click_succeeded(before_sig, after_sig, bool(check.get("changed")))
         return clicked, check, after_sig, ok
 
+    def _row_icons(self, el, frame) -> list:
+        return self.vision.find_row_icons(el.x, el.y, el.width, el.height, frame)
+
+    def _download_file(self, name: str, entities: Dict[str, Any]) -> Dict[str, Any]:
+        """Find the file name on screen, click the download icon on its row, check Downloads."""
+        emit = getattr(self, "_status_cb", None) or (lambda _m: None)
+        result: Dict[str, Any] = {"intent": "download_file", "entities": entities}
+        if not name.strip():
+            raise RuntimeError("Which file? Say its name, for example “download PDC project.pdf”.")
+        if self.automation.dry_run:
+            result["automation"] = self.automation._record("download_file", file=name)
+            return result
+        emit(f"Looking for “{name}” on screen…")
+        time.sleep(0.55)
+        frame = self.vision.capture_screen()
+        self.automation.capture_region = dict(self.vision.last_region)
+        found = resolve_click_target(name, self.vision, frame, region=self.vision.last_region)
+        row = None if found.ambiguous or found.weak else found.element
+        same_name = []
+        if row is None or not _FILE_NAME_RE.search(row.text):
+            # "PDC project" without ".pdf": take the file names that contain all the words said
+            words = set(re.findall(r"[a-z0-9]+", name.lower()))
+            for m in found.matches:
+                el = m.element
+                if not _FILE_NAME_RE.search(el.text) or not words <= set(re.findall(r"[a-z0-9]+", el.text.lower())):
+                    continue
+                if all(abs(el.center[1] - other.center[1]) > 15 for other in same_name):
+                    same_name.append(el)
+            if len({_bare_file_name(e.text, words) for e in same_name}) == 1:
+                # Chrome's download popup repeats the name at the top; the page row is lower
+                same_name = [max(same_name, key=lambda e: e.center[1])]
+            row = same_name[0] if len(same_name) == 1 else row
+        if len(same_name) > 1 or (row is None and found.ambiguous):
+            rows = [(e, self._row_icons(e, frame)) for e in same_name or [m.element for m in found.matches[:3]]]
+            result["needs_confirm"] = True
+            result["confirm_prompt"] = f"I see more than one file like “{name}”. Which one?"
+            result["candidates"] = [
+                {"text": e.text, "score": 0.8, "x": i[0][0], "y": i[0][1], "width": i[0][2], "height": i[0][3]}
+                for e, i in rows if len(i) == 1
+            ]
+            return result
+        if row is None:
+            raise RuntimeError(f"I cannot see “{name}” on the screen. Scroll until it is visible, then try again.")
+        icons = self._row_icons(row, frame)
+        if len(icons) != 1:
+            seen = "no download icon" if not icons else f"{len(icons)} icons, so I am not sure which one is download"
+            raise RuntimeError(f"I found “{row.text}”, but its row has {seen}. I clicked nothing.")
+        x, y, w, h = icons[0]
+        result["boxes"] = [
+            {"x": row.x, "y": row.y, "w": row.width, "h": row.height, "label": row.text},
+            {"x": x, "y": y, "w": w, "h": h, "label": "download"},
+        ]
+        result["capture_path"] = self.vision.save_capture(frame, label=f"download_{name}", boxes=result["boxes"])
+        before = _downloads_now()
+        emit(f"◆highlight {x} {y} {w} {h}")
+        emit(f"Clicking the download icon of “{row.text}”…")
+        clicked = self.automation.click(x + w // 2, y + h // 2, label=row.text)
+        clicked.update(action="download_file", file=row.text)
+        result["automation"] = clicked
+        for _ in range(20):
+            new = sorted(_downloads_now() - before)
+            if new or self._stop_requested:
+                break
+            time.sleep(0.4)
+        result["downloaded"] = new
+        emit("✓ New file in Downloads" if new else "Clicked download — no new file seen in Downloads yet.")
+        return result
+
     def _click_via_locate(self, element: str, prefer: str, frame, result: Dict[str, Any], emit) -> Dict[str, Any]:
         detection = self.vision.locate(element, prefer=prefer, frame=frame)
         result["detection"] = {
@@ -1166,6 +1256,9 @@ class AutomationPipeline:
                 str(entities.get("destination") or ""),
             )
             return result
+
+        if intent == "download_file":
+            return self._download_file(str(entities.get("file") or ""), entities)
 
         if intent in ("click_text", "click_button"):
             element = entities.get("element", "")
