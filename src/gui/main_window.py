@@ -500,7 +500,7 @@ class MainWindow(QMainWindow):
     def _needs_desktop_focus(self, text: str) -> bool:
         """URL/app launches don't need minimizing; clicks/typing do."""
         t = text.lower()
-        if any(k in t for k in ("click", "type", "write", "press", "scroll", "fill")):
+        if any(k in t for k in ("click", "type", "write", "press", "scroll", "fill", "download ")):
             return True
         return False
 
@@ -777,14 +777,16 @@ class MainWindow(QMainWindow):
 
         tasks = self.workflows.tasks_from_action_history(history)
         if not tasks:
-            QMessageBox.warning(
-                self,
-                "No steps to save",
-                "Do some actions first (Record steps, then speak/type commands), "
-                "then Save as workflow.\n\n"
-                "Example: Open Chrome → Search weather → Copy file report to Desktop",
+            # Nothing was recorded: let the user build the steps by hand
+            dlg = WorkflowEditorDialog(
+                {"name": name, "tasks": [{"intent": "open_url", "input_value": "facebook, linkedin"}]}, self
             )
-            return
+            if dlg.exec_() != QDialog.Accepted:
+                return
+            payload = dlg.result_payload()
+            name, tasks = payload.get("name") or name, payload.get("tasks") or []
+            if not tasks:
+                return
         try:
             self.workflows.create_workflow(
                 self.user["user_id"],

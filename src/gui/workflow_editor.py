@@ -17,13 +17,17 @@ from PyQt5.QtWidgets import (
     QWidget,
 )
 
+from src.workflows.service import WorkflowService
+
 INTENTS = [
+    "open_url",
     "open_app",
     "open_file",
     "wait",
     "search_web",
     "click_text",
     "click_button",
+    "download_file",
     "type_text",
     "fill_form",
     "press_key",
@@ -43,7 +47,8 @@ class WorkflowEditorDialog(QDialog):
         self.name = QLineEdit(workflow.get("name") or "")
         root.addWidget(QLabel("Workflow name"))
         root.addWidget(self.name)
-        hint = QLabel("Each card is one step. Use ↑ ↓ to reorder.")
+        hint = QLabel("Each card is one step. Use ↑ ↓ to reorder. For open_url, type website names "
+                      "separated by commas (facebook, linkedin) to open them as tabs in one window.")
         hint.setObjectName("pageSubtitle")
         root.addWidget(hint)
 
@@ -94,6 +99,8 @@ class WorkflowEditorDialog(QDialog):
         row.addWidget(dup)
         row.addWidget(delete)
         meta = {"widget": card, "intent": intent, "target": target, "value": value}
+        # Remember extra options, so saving an untouched step does not lose them
+        meta["old"] = (intent.currentText(), target.text(), value.text(), WorkflowService._task_params(task))
         if index is None:
             self._rows.append(meta)
             self.list_layout.addWidget(card)
@@ -145,11 +152,18 @@ class WorkflowEditorDialog(QDialog):
             intent = row["intent"].currentText()
             target = row["target"].text().strip()
             value = row["value"].text().strip()
-            if intent in ("click_text", "click_button") and not target:
+            if intent in ("click_text", "click_button", "download_file") and not target:
                 # The button name may be typed in either box
                 target, value = value, ""
+            if intent == "open_url" and target:
+                # Website names may be typed in either box
+                value, target = ", ".join(t for t in (target, value) if t), ""
             params: Dict[str, Any] = {}
-            if intent == "wait":
+            if intent == "open_url":
+                params["url"] = value
+            elif intent == "download_file":
+                params["file"] = target
+            elif intent == "wait":
                 try:
                     params["seconds"] = float(value or 1)
                 except ValueError:
@@ -165,11 +179,13 @@ class WorkflowEditorDialog(QDialog):
             elif intent in ("copy_file", "move_file"):
                 params["source"] = target
                 params["destination"] = value
+            if (intent, row["target"].text(), row["value"].text()) == row["old"][:3] and row["old"][3]:
+                params = dict(row["old"][3])
             tasks.append(
                 {
                     "intent": intent,
                     "target_app": target if intent in ("open_app", "open_file") else "",
-                    "target_element": target if intent.startswith("click") or intent == "fill_form" else "",
+                    "target_element": target if intent.startswith("click") or intent in ("fill_form", "download_file") else "",
                     "input_value": value,
                     "params": params,
                     "step_order": i,
