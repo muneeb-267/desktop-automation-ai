@@ -391,6 +391,21 @@ class AutomationEngine:
         self._sleep(self.app_launch_wait)
         return entry
 
+    def open_tabs(self, urls: List[str]) -> Dict[str, Any]:
+        """Open several websites as tabs of one new Chrome window."""
+        chrome = _chrome_executable()
+        if self.dry_run or not chrome:
+            for url in urls:
+                entry = self.open_url(url)
+            return entry
+        entry = self._record("open_url", url=", ".join(urls), launched_with=chrome)
+        subprocess.Popen(
+            [chrome, *_CHROME_A11Y_FLAGS, "--new-window", *urls],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        self._sleep(self.app_launch_wait)
+        return entry
+
     def search_google(self, query: str) -> Dict[str, Any]:
         """Open Google and run a search query directly."""
         q = (query or "").strip()
