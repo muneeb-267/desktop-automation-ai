@@ -53,7 +53,17 @@ _PORTAL_STEPS = [
      '{"optional":true,"wait_for":10,"needs_previous":true,"only_if":"Pick an account"}'),
 ]
 
+_TABS_WORKFLOW = (
+    "Open My Websites",
+    "Open several websites as tabs in one Chrome window",
+    "voice",
+    [
+        (1, "open_url", "", "", "facebook, linkedin, youtube, github", "{}"),
+    ],
+)
+
 _SAMPLE_WORKFLOWS = [
+    _TABS_WORKFLOW,
     (
         "Morning Study Setup",
         "Open notes and prepare study apps",
@@ -185,6 +195,7 @@ class Database:
         self._conn.executescript(sql)
         self._conn.commit()
         self._upgrade_portal_workflow()
+        self._add_tabs_workflow_once()
 
     def _upgrade_portal_workflow(self) -> None:
         """Give existing accounts the working portal steps; edited copies are left alone."""
@@ -265,33 +276,46 @@ class Database:
         if existing and int(existing["c"]) > 0:
             return
 
-        for name, desc, trigger, steps in _SAMPLE_WORKFLOWS:
-            wcur = self.execute(
-                """
-                INSERT INTO Workflow (name, description, trigger_type, is_active, user_id)
-                VALUES (?, ?, ?, 1, ?)
-                """,
-                (name, desc, trigger, user_id),
-            )
-            wid = int(wcur.lastrowid)
+        for sample in _SAMPLE_WORKFLOWS:
+            self._add_sample_workflow(user_id, sample)
+
+    def _add_sample_workflow(self, user_id: int, sample: tuple) -> None:
+        name, desc, trigger, steps = sample
+        wcur = self.execute(
+            """
+            INSERT INTO Workflow (name, description, trigger_type, is_active, user_id)
+            VALUES (?, ?, ?, 1, ?)
+            """,
+            (name, desc, trigger, user_id),
+        )
+        wid = int(wcur.lastrowid)
+        self.execute(
+            """
+            INSERT INTO AutomationRule
+                (condition, action, priority, rule_name, is_active, workflow_id)
+            VALUES (?, ?, ?, ?, 1, ?)
+            """,
+            ('{"when":"manual"}', "run_workflow", 10, "Always run", wid),
+        )
+        for order, intent, app, element, value, params in steps:
             self.execute(
                 """
-                INSERT INTO AutomationRule
-                    (condition, action, priority, rule_name, is_active, workflow_id)
-                VALUES (?, ?, ?, ?, 1, ?)
+                INSERT INTO Task (
+                    workflow_id, step_order, intent, target_app,
+                    target_element, input_value, params_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
                 """,
-                ('{"when":"manual"}', "run_workflow", 10, "Always run", wid),
+                (wid, order, intent, app, element, value, params),
             )
-            for order, intent, app, element, value, params in steps:
-                self.execute(
-                    """
-                    INSERT INTO Task (
-                        workflow_id, step_order, intent, target_app,
-                        target_element, input_value, params_json
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    (wid, order, intent, app, element, value, params),
-                )
+
+    def _add_tabs_workflow_once(self) -> None:
+        """Existing accounts get the new sample one time, so a deleted copy stays deleted."""
+        if int(self.fetchone("PRAGMA user_version")[0]) >= 1:
+            return
+        users = self.fetchall("SELECT DISTINCT user_id FROM Workflow WHERE user_id IS NOT NULL")
+        for row in users:
+            self._add_sample_workflow(int(row["user_id"]), _TABS_WORKFLOW)
+        self.execute("PRAGMA user_version = 1")
 
     def seed_defaults(self, config: Dict[str, Any]) -> None:
         """Optionally create a legacy demo user (off by default)."""
